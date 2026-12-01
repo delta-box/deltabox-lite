@@ -54,6 +54,7 @@ pub struct SessionCoordinator {
     project: PathBuf,
     routes: RwLock<HashMap<String, FilesystemMode>>,
     attach_sessions: bool,
+    command_execution: CommandExecutionMode,
     /// Owner locks for the sessions this process is attached to.
     owners: Mutex<HashMap<String, crate::owner::OwnerGuard>>,
     #[cfg(not(windows))]
@@ -80,6 +81,7 @@ impl SessionCoordinator {
     pub fn new_with_options(project: &Path, options: CoordinatorOptions) -> Result<Self> {
         let project = project.canonicalize()?;
         let attach_sessions = options.attach_sessions;
+        let command_execution = options.command_execution;
         let helper_bin = options
             .helper_bin
             .clone()
@@ -119,6 +121,7 @@ impl SessionCoordinator {
             project,
             routes: RwLock::new(HashMap::new()),
             attach_sessions,
+            command_execution,
             owners: Mutex::new(HashMap::new()),
             #[cfg(not(windows))]
             copy_private,
@@ -165,13 +168,17 @@ impl SessionCoordinator {
             ));
         }
         let requested = requested.unwrap_or(default_mode());
+        if requested == FilesystemMode::CopyPrivate && durability == DurabilityMode::Strict {
+            return Err(Error::InvalidDurability(
+                "strict durability requires a CB-CoW filesystem mode".into(),
+            ));
+        }
+        // Every OS limitation is checked here, from one table, before any
+        // backend is asked.
+        crate::capabilities::PlatformCapabilities::current(requested, self.command_execution)
+            .check_start(durability, group_commit_ms)?;
         let info = match requested {
             FilesystemMode::CopyPrivate => {
-                if durability == DurabilityMode::Strict {
-                    return Err(Error::InvalidDurability(
-                        "strict durability requires a CB-CoW filesystem mode".into(),
-                    ));
-                }
                 #[cfg(not(windows))]
                 {
                     self.copy_private.start_with_filesystem(

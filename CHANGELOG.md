@@ -37,6 +37,12 @@ Unreleased section below into the new version's section.
   under a denied directory is denied on every platform (a `dir/name` pattern
   used to miss its children on Linux and macOS). Windows no longer reserves a
   nested `.deltabox` directory, matching Linux and macOS.
+- Platform limitations are checked from `PlatformCapabilities` before any
+  backend starts a session, with one message shape, for example "Windows
+  cbcow-through sessions do not support strict durability". A macOS
+  `group_commit_ms` request now fails as `unsupported` like on Windows,
+  instead of `invalid durability`. Windows `degraded_protections` comes from
+  the same table.
 
 ## [0.5.0] - 2026-11-21
 

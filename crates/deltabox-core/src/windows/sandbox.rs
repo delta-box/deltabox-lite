@@ -3,6 +3,8 @@
 //! hostname allowlists and per-exec approvals go through the loopback proxy in
 //! `crate::network`, the one destination the rules then allow.
 use super::engine::Manifest;
+use crate::capabilities::{Feature, PlatformCapabilities};
+use crate::coordinator::CommandExecutionMode;
 use crate::network::NetworkProxy;
 use crate::pathmap::PathMapper;
 use crate::policy::{NetworkMode, Policy};
@@ -173,10 +175,9 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
     if params.argv.is_empty() {
         return Err(Error::InvalidPolicy("empty argv".into()));
     }
+    let caps = PlatformCapabilities::current(manifest.fs_mode, CommandExecutionMode::Sandboxed);
     if params.execution_profile != ExecutionProfile::WorkspaceWrite {
-        return Err(Error::Unsupported(
-            "Windows read-write execution profiles are reserved; use workspace-write".into(),
-        ));
+        caps.require(Feature::ReadWriteProfile)?;
     }
     // Network: this command's grants, then the proxy where one is needed. The
     // policy it leaves behind names only what PSEC rules can express.
@@ -403,9 +404,7 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
         .iter()
         .any(|p| p != Path::new("."))
     {
-        return Err(Error::Unsupported(
-            "Windows filesystem write grants currently support only the project view".into(),
-        ));
+        caps.require(Feature::StandingWriteGrants)?;
     }
     let mut writable_roots = vec![unicode(&view)?, unicode(&manifest.scratch)?];
     for path in &granted_write {

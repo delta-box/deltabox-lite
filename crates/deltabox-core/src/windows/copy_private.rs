@@ -884,7 +884,12 @@ impl Session {
         };
         let mut filesystem = FilesystemInfo::copy_private(FilesystemMode::CopyPrivate, None);
         filesystem.isolation_provider = Some("mxc-psec-filesystem".into());
-        filesystem.degraded_protections = Some(vec!["resource-limits".into()]);
+        let degraded = crate::capabilities::PlatformCapabilities::current(
+            FilesystemMode::CopyPrivate,
+            crate::coordinator::CommandExecutionMode::Sandboxed,
+        )
+        .degraded_protections();
+        filesystem.degraded_protections = (!degraded.is_empty()).then_some(degraded);
         Ok(SessionInfo {
             session_id: self.manifest.session_id.clone(),
             project: self.manifest.source.clone(),

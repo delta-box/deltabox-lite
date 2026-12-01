@@ -65,9 +65,8 @@ impl Manager {
         if mode == FilesystemMode::CopyPrivate {
             return Err(Error::Unsupported("use start_copy_private for copy-private sessions".into()));
         }
-        if group.is_some() {return Err(Error::Unsupported("Windows group commit is not implemented".into()));}
+        crate::capabilities::PlatformCapabilities::current(mode,self.command_execution).check_start(durability,group)?;
         if durability==DurabilityMode::Strict {
-            if mode!=FilesystemMode::CbcowPrivate {return Err(Error::Unsupported("Windows strict durability requires cbcow-private".into()));}
             crate::windows::durability::qualify(&self.project)?;
             crate::windows::durability::qualify(&self.state)?;
             crate::windows::durability::persist_directories(&self.created_state_dirs)?;
@@ -147,9 +146,7 @@ impl Manager {
     /// no WinFsp mount or helper process. Like cbcow-private it shares
     /// admission, so it waits for a through session but does not block siblings.
     pub(crate) fn start_copy_private(&self,policy:Option<&Path>)->Result<SessionInfo> {
-        if self.command_execution == CommandExecutionMode::Trusted {
-            return Err(Error::Unsupported("Windows trusted execution currently requires a CB-CoW filesystem mode".into()));
-        }
+        crate::capabilities::PlatformCapabilities::current(FilesystemMode::CopyPrivate,self.command_execution).check_start(DurabilityMode::Fast,None)?;
         let policy=match policy {Some(path)=>crate::policy::Policy::load(path)?,None=>crate::policy::Policy::default_agent()};
         crate::windows::sandbox::check_network_policy(&policy)?;
         let id=uuid::Uuid::new_v4().to_string();

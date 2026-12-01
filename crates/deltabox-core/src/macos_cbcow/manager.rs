@@ -115,11 +115,8 @@ impl Manager {
         durability: DurabilityMode,
         group_commit_ms: Option<u64>,
     ) -> Result<SessionInfo> {
-        if group_commit_ms.is_some() {
-            return Err(Error::InvalidDurability(
-                "group commit is unavailable for the macOS native provider".into(),
-            ));
-        }
+        crate::capabilities::PlatformCapabilities::current(mode, self.execution_mode)
+            .check_start(durability, group_commit_ms)?;
         let mode = match mode {
             FilesystemMode::CbcowThrough => Mode::Through,
             FilesystemMode::CbcowPrivate => Mode::Private,

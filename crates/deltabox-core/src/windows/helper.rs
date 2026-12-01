@@ -122,7 +122,14 @@ pub fn session_info(engine: &Engine, pid: Option<u32>) -> Result<SessionInfo> {
         filesystem.rollback_guarantee = "winfsp-routed-writes-only".into();
     }
     filesystem.helper_pid = pid;
-    filesystem.degraded_protections = Some(vec!["resource-limits".into()]);
+    let execution = if engine.manifest.trusted {
+        crate::coordinator::CommandExecutionMode::Trusted
+    } else {
+        crate::coordinator::CommandExecutionMode::Sandboxed
+    };
+    let degraded = crate::capabilities::PlatformCapabilities::current(engine.manifest.fs_mode, execution)
+        .degraded_protections();
+    filesystem.degraded_protections = (!degraded.is_empty()).then_some(degraded);
     Ok(SessionInfo {
         session_id: engine.manifest.session_id.clone(),
         project: engine.manifest.source.clone(),
