@@ -306,8 +306,7 @@ fn git_write_operations_work_in_all_windows_modes() {
         let status = s.action(&["exec"], &["--", "git", "status"]);
         assert_eq!(status["exit_code"], 0, "{mode}: git status: {status}");
 
-        let write = s.cmd("echo v2> b.txt");
-        assert!(write.status.success(), "{mode}: write b.txt: {}", String::from_utf8_lossy(&write.stderr));
+        s.powershell("Set-Content -LiteralPath 'b.txt' -Value 'v2'");
 
         let add = s.action(&["exec"], &["--", "git", "add", "b.txt"]);
         assert_eq!(add["exit_code"], 0, "{mode}: git add: {add}");

@@ -76,6 +76,59 @@ fn is_batch_script(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
+/// Resolve a Node.js `.cmd` shim (e.g. `npm.cmd`, `npx.cmd`, `corepack.cmd`, or
+/// a `node_modules\.bin\*.cmd` cmd-shim) directly to `(node.exe, script.js)`.
+/// Launching `node.exe` directly avoids `cmd.exe`, which rejects UNC working
+/// directories (`\\deltabox\<id>`) and falls back to `C:\Windows`.
+fn resolve_node_cmd_shim(script: &Path, cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dir = script.parent()?;
+    let stem = script.file_stem()?.to_str()?;
+    let known = match stem.to_ascii_lowercase().as_str() {
+        "npm" => Some(dir.join("node_modules\\npm\\bin\\npm-cli.js")),
+        "npx" => Some(dir.join("node_modules\\npm\\bin\\npx-cli.js")),
+        "corepack" => Some(dir.join("node_modules\\corepack\\dist\\corepack.js")),
+        _ => None,
+    };
+    let entry = if let Some(path) = known.filter(|p| p.is_file()) {
+        path
+    } else {
+        let meta = std::fs::metadata(script).ok()?;
+        if meta.len() > 8192 {
+            return None;
+        }
+        let content = std::fs::read_to_string(script).ok()?;
+        // Standard npm/pnpm cmd-shim line: `"%dp0%\...\cli.js" %*` or `"%~dp0\...\cli.js" %*`
+        let mut found = None;
+        for token in content.split('"') {
+            let rel = token
+                .strip_prefix("%dp0%\\")
+                .or_else(|| token.strip_prefix("%~dp0\\"))
+                .or_else(|| token.strip_prefix("%dp0%/"))
+                .or_else(|| token.strip_prefix("%~dp0/"));
+            if let Some(rel) = rel {
+                let lower = rel.to_ascii_lowercase();
+                if lower.ends_with(".js") || lower.ends_with(".cjs") || lower.ends_with(".mjs") {
+                    let candidate = dir.join(rel);
+                    if candidate.is_file() {
+                        found = Some(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        found?
+    };
+    let node = {
+        let sibling = dir.join("node.exe");
+        if sibling.is_file() {
+            sibling
+        } else {
+            resolve_program("node.exe", cwd).ok()?
+        }
+    };
+    Some((node, entry))
+}
+
 fn resolve_program(program: &str, cwd: &Path) -> Result<PathBuf> {
     let input = Path::new(program);
     let mut candidates = Vec::new();
@@ -202,27 +255,37 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
         .collect::<Result<_>>()?;
     let bare_name = !Path::new(&argv[0]).is_absolute() && Path::new(&argv[0]).components().count() == 1;
     let program = resolve_program(&argv[0], &cwd)?;
+    let mut extra_read_parents = Vec::new();
     if is_batch_script(&program) {
-        let cmd = std::env::var_os("COMSPEC")
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                std::env::var_os("SystemRoot")
-                    .map(|root| PathBuf::from(root).join("System32\\cmd.exe"))
-            })
-            .ok_or_else(|| Error::Backend("cmd.exe not found for Windows batch script".into()))?;
-        let script = if bare_name {
-            program
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-                .unwrap_or(unicode(&program)?)
+        if let Some((node, entry)) = resolve_node_cmd_shim(&program, &cwd) {
+            if let Some(parent) = node.parent().filter(|p| !p.starts_with(&view)) {
+                extra_read_parents.push(parent.to_path_buf());
+            }
+            let rest = argv.split_off(1);
+            argv = vec![unicode(&node)?, unicode(&entry)?];
+            argv.extend(rest);
         } else {
-            unicode(&program)?
-        };
-        let rest = argv.split_off(1);
-        argv = vec![unicode(&cmd)?, "/d".into(), "/c".into(), script];
-        argv.extend(rest);
+            let cmd = std::env::var_os("COMSPEC")
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    std::env::var_os("SystemRoot")
+                        .map(|root| PathBuf::from(root).join("System32\\cmd.exe"))
+                })
+                .ok_or_else(|| Error::Backend("cmd.exe not found for Windows batch script".into()))?;
+            let script = if bare_name {
+                program
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+                    .unwrap_or(unicode(&program)?)
+            } else {
+                unicode(&program)?
+            };
+            let rest = argv.split_off(1);
+            argv = vec![unicode(&cmd)?, "/d".into(), "/c".into(), script];
+            argv.extend(rest);
+        }
     } else {
         argv[0] = unicode(&program)?;
     }
@@ -305,6 +368,12 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
     }
     if let Some(parent) = program.parent().filter(|p| !p.starts_with(&view)) {
         read.push(unicode(parent)?);
+    }
+    for parent in extra_read_parents {
+        let path = unicode(&parent)?;
+        if !read.contains(&path) {
+            read.push(path);
+        }
     }
     for path in &manifest.policy.filesystem.read {
         if path == Path::new(".") || path.to_string_lossy().starts_with('/') {

@@ -420,22 +420,7 @@ __declspec(dllexport) NTSTATUS db_mount(const WCHAR *root,const WCHAR *view,cons
     const WCHAR *mount_view=!wcsncmp(view,L"\\\\?\\",4)?view+4:view;
     WCHAR drive[3]={0};
     if(wcslen(mount_view)==3 && mount_view[1]==L':'){drive[0]=mount_view[0];drive[1]=L':';}
-    if(NT_SUCCESS(status)){db->fs->UserContext=db;pGuard(db->fs,FSP_FILE_SYSTEM_OPERATION_GUARD_STRATEGY_COARSE);
-        /* Prefer a drive letter so cmd.exe and batch scripts (e.g. npm.cmd)
-           keep the session view as their working directory instead of falling
-           back to C:\Windows on a UNC path. */
-        status=STATUS_UNSUCCESSFUL;
-        if(drive[0]) status=pMount(db->fs,drive);
-        if(!NT_SUCCESS(status)) {
-            DWORD used=GetLogicalDrives();
-            for(int i=25;i>=3;--i) {
-                if(used & (1u<<i)) continue;
-                WCHAR candidate[3]={(WCHAR)(L'A'+i),L':',0};
-                status=pMount(db->fs,candidate);
-                if(NT_SUCCESS(status)) break;
-            }
-        }
-        if(!NT_SUCCESS(status)) status=pMount(db->fs,NULL);
+    if(NT_SUCCESS(status)){db->fs->UserContext=db;pGuard(db->fs,FSP_FILE_SYSTEM_OPERATION_GUARD_STRATEGY_COARSE);status=pMount(db->fs,drive[0]?drive:NULL);
         if(!NT_SUCCESS(status))fprintf(stderr,"WinFsp mount point: %08lx\n",(unsigned long)status);}
     if(NT_SUCCESS(status))status=pStart(db->fs,0);
     if(!NT_SUCCESS(status)){if(db->fs)pDelete(db->fs);free(db->root);free(db);return status;}
