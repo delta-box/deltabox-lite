@@ -9,6 +9,15 @@ Unreleased section below into the new version's section.
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows `cbcow-through` and `cbcow-private` commands now run in the caller
+  process, like on Linux and macOS: `spawn()` streams their stdout/stderr live,
+  reports a real `pid`, and a cancel ends the command in-process. The WinFsp
+  helper only serves the view and the transaction boundaries around a command.
+- Windows `spawn()` reports the sandboxed command's `pid` in every mode,
+  `copy-private` included.
+
 ## [0.5.0] - 2026-11-21
 
 ### Added

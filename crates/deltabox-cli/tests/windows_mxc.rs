@@ -203,8 +203,9 @@ fn copy_private_commands_run_in_the_private_copy_and_policy_violations_roll_back
 }
 
 /// Cancelling an in-flight exec ends the whole sandboxed command tree and
-/// leaves the session usable across all three Windows modes: in-process
-/// (`copy-private`) and helper-backed (`cbcow-through`, `cbcow-private`).
+/// leaves the session usable across all three Windows modes. Every mode runs
+/// the command in the caller process; `cbcow-*` only asks the WinFsp helper
+/// for the boundaries around it, so the cancel never crosses a process.
 #[test]
 #[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
 fn cancelling_an_exec_kills_the_sandboxed_command_tree() {
@@ -275,6 +276,93 @@ fn cancelling_an_exec_kills_the_sandboxed_command_tree() {
         let value: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(value["exit_code"], 0, "{mode}: {value}");
         assert!(value["stdout"].as_str().unwrap().contains("alive"), "{mode}: {value}");
+    }
+}
+
+/// A streamed exec (what `deltabox-node`'s `spawn()` uses) relays output live
+/// into the caller's pipes and reports the command's pid while it runs, in
+/// all three Windows modes. `cbcow-*` commands run in the caller process,
+/// like on Linux and macOS, so the caller's `stdio::scope` reaches them.
+#[test]
+#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
+fn a_streamed_exec_relays_output_live_and_reports_its_pid() {
+    use deltabox_core::coordinator::{CoordinatorOptions, SessionCoordinator};
+    use deltabox_core::protocol::ExecParams;
+    use std::io::{BufRead, BufReader, Read};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+
+    for mode in ["copy-private", "cbcow-through", "cbcow-private"] {
+        let s = Session::start(mode, &[("a.txt", "v1")]);
+        let coordinator = SessionCoordinator::new_with_options(
+            &s.project,
+            CoordinatorOptions {
+                state_dir: Some(s.root.path().join("state")),
+                runtime_dir: Some(s.root.path().join("runtime")),
+                ..CoordinatorOptions::default()
+            },
+        )
+        .unwrap();
+
+        let (out_read, out_write) = std::io::pipe().unwrap();
+        let (mut err_read, err_write) = std::io::pipe().unwrap();
+        let pid = Arc::new(AtomicU32::new(0));
+        // The first line must arrive while the command still runs: record
+        // when it did, and the pid reported by then.
+        let watcher = {
+            let pid = Arc::clone(&pid);
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(out_read).lines();
+                let first = lines.next().unwrap().unwrap();
+                let (at, pid_then) = (Instant::now(), pid.load(Ordering::Acquire));
+                let rest: Vec<String> = lines.map(Result::unwrap).collect();
+                let mut err = String::new();
+                err_read.read_to_string(&mut err).unwrap();
+                (first, at, pid_then, rest, err)
+            })
+        };
+        let result = {
+            let _scope = deltabox_core::stdio::scope(out_write, err_write, Arc::clone(&pid));
+            coordinator
+                .exec(ExecParams {
+                    session_id: s.id.clone(),
+                    argv: vec![
+                        ps.to_str().unwrap().into(),
+                        "-NoLogo".into(),
+                        "-NoProfile".into(),
+                        "-NonInteractive".into(),
+                        "-Command".into(),
+                        "[Console]::Out.WriteLine('first'); [Console]::Out.Flush(); \
+                         Start-Sleep -Seconds 4; [Console]::Error.WriteLine('err'); \
+                         [Console]::Out.WriteLine('last')"
+                            .into(),
+                    ],
+                    cwd: None,
+                    env: None,
+                    label: None,
+                    execution_profile: Default::default(),
+                    network_allow: Vec::new(),
+                    fs_read_allow: Vec::new(),
+                    fs_write_allow: Vec::new(),
+                })
+                .unwrap()
+        };
+        let finished = Instant::now();
+        let (first, first_at, pid_then, rest, err) = watcher.join().unwrap();
+        assert_eq!(first.trim(), "first", "{mode}");
+        assert!(
+            finished.duration_since(first_at) >= Duration::from_secs(2),
+            "{mode}: output was buffered until exit instead of streamed"
+        );
+        assert_ne!(pid_then, 0, "{mode}: pid not reported while the command ran");
+        assert_eq!(rest.iter().map(|l| l.trim()).collect::<Vec<_>>(), ["last"], "{mode}");
+        assert_eq!(err.trim(), "err", "{mode}");
+        assert_eq!(result.exit_code, Some(0), "{mode}: {result:?}");
+        // Streamed output goes to the caller, not into the result.
+        assert!(result.stdout.is_empty() && result.stderr.is_empty(), "{mode}: {result:?}");
     }
 }
 

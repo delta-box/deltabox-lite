@@ -275,7 +275,26 @@ impl Manager {
     pub fn exec(&self,p:ExecParams)->Result<ExecResult> {
         let id=p.session_id.clone();
         if let Some(mut session)=self.copy_session(&id)? {return session.exec(p);}
-        self.call(&id,Method::SessionExec(p))
+        // The command runs here, in the caller, as on Linux and macOS: its
+        // output streams to `spawn()`, its pid is reported, and a cancel ends
+        // it in this process. The helper only serves the WinFsp view and the
+        // transaction boundaries around the command. The operation lock is
+        // held throughout, so commit, abort and checkpoint wait for the
+        // command and its closing boundary.
+        let store=self.store(&id)?;
+        let _operation=helper::lock(&store.join("operation.lock"),Duration::from_secs(660))?;
+        self.ensure_helper(&id)?;
+        helper::boundary(&store)?;
+        let manifest=self.manifest(&id)?;
+        let result=if manifest.trusted {
+            crate::windows::sandbox::execute_trusted(&manifest,p)
+        } else {
+            crate::windows::sandbox::execute(&manifest,p,&store)
+        };
+        // The closing boundary runs whatever the command did, a cancel
+        // included; a failed boundary outranks the command's result.
+        helper::boundary(&store)?;
+        result
     }
     pub fn read_file(&self,id:&str,path:&Path)->Result<FsReadResult> {
         if let Some(mut session)=self.copy_session(id)? {return session.read_file(path);}

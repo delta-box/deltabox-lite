@@ -18,10 +18,22 @@ pub struct Ready {
     pub address: std::net::SocketAddr,
     pub pid: u32,
 }
+/// What a caller asks of the helper. Commands do not run here: the caller
+/// runs them in its own process (as on Linux and macOS) and only asks the
+/// helper for the filesystem fences around them.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Call {
+    /// A session operation served by the helper's engine.
+    Method(Method),
+    /// Wait for writers in the WinFsp view to finish and make the changes
+    /// made so far durable (a transaction boundary).
+    Boundary,
+}
 #[derive(Serialize, Deserialize)]
 struct Request {
     token: String,
-    method: Method,
+    call: Call,
 }
 #[derive(Serialize, Deserialize)]
 struct Response {
@@ -52,6 +64,16 @@ pub fn lock(path: &Path, timeout: Duration) -> Result<File> {
 }
 
 pub fn request(state: &Path, method: Method) -> Result<Value> {
+    send(state, Call::Method(method))
+}
+
+/// Ask the helper for a transaction boundary: before a command starts and
+/// after it ends, the same fences Linux and macOS take around a command.
+pub fn boundary(state: &Path) -> Result<()> {
+    send(state, Call::Boundary).map(|_| ())
+}
+
+fn send(state: &Path, call: Call) -> Result<Value> {
     let manifest: Manifest = serde_json::from_slice(&fs::read(state.join("session.json"))?)?;
     let ready: Ready = serde_json::from_slice(&fs::read(state.join("ready.json"))?)?;
     let mut stream = TcpStream::connect_timeout(&ready.address, Duration::from_secs(3))?;
@@ -61,18 +83,13 @@ pub fn request(state: &Path, method: Method) -> Result<Value> {
         &mut stream,
         &Request {
             token: manifest.token,
-            method,
+            call,
         },
     )?;
     stream.write_all(b"\n")?;
     stream.flush()?;
-    // Half-close the write side when this execution is cancelled so the helper
-    // observes EOF, kills the sandboxed command tree, finishes its boundary,
-    // and returns a response instead of leaving the process orphaned.
-    let cancel_stream = stream.try_clone()?;
-    let _cancel = crate::cancel::register(move || {
-        let _ = cancel_stream.shutdown(std::net::Shutdown::Write);
-    });
+    // No helper call runs a command, so none is cancelled: a cancel ends the
+    // command in the caller, and the closing boundary must still complete.
     let mut line = String::new();
     BufReader::new(stream)
         .take(32 * 1024 * 1024)
@@ -170,11 +187,10 @@ pub fn run(state: &Path) -> Result<()> {
         if request.token != engine.lock().unwrap().manifest.token {
             continue;
         }
-        let stopping = matches!(request.method, Method::SessionStop(_));
-        let result = if matches!(request.method, Method::SessionExec(_)) {
-            dispatch_cancellable(&engine, &mount, state, request.method, &stream)
-        } else {
-            dispatch(&engine, &mount, state, request.method)
+        let stopping = matches!(request.call, Call::Method(Method::SessionStop(_)));
+        let result = match request.call {
+            Call::Boundary => mount.boundary().map(|()| Value::Null),
+            Call::Method(method) => dispatch(&engine, &mount, method),
         };
         if matches!(&result, Err(Error::Io(_))) {
             let mut e = engine.lock().unwrap();
@@ -213,67 +229,9 @@ pub fn run(state: &Path) -> Result<()> {
     Ok(())
 }
 
-fn dispatch_cancellable(
-    engine: &Arc<Mutex<Engine>>,
-    mount: &Mount,
-    state: &Path,
-    method: Method,
-    stream: &TcpStream,
-) -> Result<Value> {
-    let (_scope, handle) = crate::cancel::scope();
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let watcher = stream.try_clone().ok().map(|mut peer| {
-        let handle = handle.clone();
-        let done = Arc::clone(&done);
-        let _ = peer.set_read_timeout(Some(Duration::from_millis(20)));
-        std::thread::spawn(move || {
-            let mut byte = [0u8; 1];
-            while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                match peer.read(&mut byte) {
-                    Ok(0) => {
-                        handle.cancel();
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(_) => {
-                        handle.cancel();
-                        break;
-                    }
-                }
-            }
-        })
-    });
-    let result = dispatch(engine, mount, state, method);
-    done.store(true, std::sync::atomic::Ordering::SeqCst);
-    if let Some(watcher) = watcher {
-        let _ = watcher.join();
-    }
-    result
-}
-
-fn dispatch(
-    engine: &Arc<Mutex<Engine>>,
-    mount: &Mount,
-    state: &Path,
-    method: Method,
-) -> Result<Value> {
+fn dispatch(engine: &Arc<Mutex<Engine>>, mount: &Mount, method: Method) -> Result<Value> {
     mount.boundary()?;
     match method {
-        Method::SessionExec(params) => {
-            let manifest = engine.lock().unwrap().manifest.clone();
-            let result = if manifest.trusted {
-                super::sandbox::execute_trusted(&manifest, params)
-            } else {
-                super::sandbox::execute(&manifest, params, state)
-            };
-            mount.boundary()?;
-            serde_json::to_value(result?).map_err(Into::into)
-        }
         Method::FsRead(params) => {
             let manifest = engine.lock().unwrap().manifest.clone();
             let path = relative(&manifest, &params.path)?;

@@ -490,6 +490,8 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
     let mut process = BaseContainerRunner::new()
         .spawn(&request, &mut logger, StdioMode::Pipes)
         .map_err(|e| Error::Backend(format!("MXC launch failed: {}", e.error_message)))?;
+    // Report the pid as soon as the command exists, like Linux and macOS.
+    crate::stdio::started(process.id());
     drop(process.take_stdin());
     let stdout = process
         .take_stdout()
