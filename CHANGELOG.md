@@ -43,6 +43,12 @@ Unreleased section below into the new version's section.
   `group_commit_ms` request now fails as `unsupported` like on Windows,
   instead of `invalid durability`. Windows `degraded_protections` comes from
   the same table.
+- `deltabox_core::prepared_exec::PreparedExec` plans every command the same
+  way on every platform (trusted-mode grant refusal, execution profile,
+  network approvals, filesystem grants, backing-project deniability);
+  `PathMapper::map_request` maps argv, cwd and environment into the view.
+  The Linux, macOS, copy-private and Windows managers use them instead of
+  their own copies.
 
 ## [0.5.0] - 2026-11-21
 

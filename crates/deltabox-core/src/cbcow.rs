@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::journal::{Journal, JournalEntry, JournalKind};
 use crate::locks::Lock;
 use crate::pathmap::PathMapper;
+use crate::prepared_exec::{ExecGrants, PreparedExec};
 use crate::policy::Policy;
 use crate::private_publish::{
     materialize_with_durability, retire_orphans, AcceptedIndex, Publication, PublicationPhase, PublishChange,
@@ -13,7 +14,7 @@ use crate::private_publish::{
 };
 use crate::protocol::{
     AbortParams, AbortResult, ActiveReview, CheckpointInfo, CheckpointParams, CommitParams,
-    CommitResult, DiffParams, DiffResult, DurabilityMode, ExecParams, ExecRequest, ExecResult,
+    CommitResult, DiffParams, DiffResult, DurabilityMode, ExecParams, ExecResult,
     FilesystemInfo, FsReadResult, ReviewBeginParams, SessionInfo, SessionSpec, SessionStatus,
 };
 use crate::session::{now_ms, SessionMeta, SessionRegistry};
@@ -480,56 +481,25 @@ impl Manager {
     }
 
     pub fn exec(&self, params: ExecParams) -> Result<ExecResult> {
+        let grants = ExecGrants::of(&params);
+        grants.check_execution(self.execution_mode)?;
+        let prepare = |policy: &crate::policy::Policy| PreparedExec::build(policy, grants);
         let ExecParams {
             session_id,
             argv,
             cwd,
             env,
             label,
-            execution_profile,
-            network_allow,
-            fs_read_allow,
-            fs_write_allow,
-        } = params;
-        if self.execution_mode == CommandExecutionMode::Trusted
-            && !(fs_read_allow.is_empty() && fs_write_allow.is_empty())
-        {
-            return Err(Error::Unsupported(
-                "filesystem grants require deltabox isolation".into(),
-            ));
-        }
-        if self.execution_mode == CommandExecutionMode::Trusted && !network_allow.is_empty() {
-            return Err(Error::Unsupported(
-                "network grants require deltabox isolation".into(),
-            ));
-        }
+            ..
+        } = params.clone();
         let _lock = self.exec_lock(&session_id)?;
         let meta = self.running_meta(&session_id)?;
         let result = match self.execution_mode {
             CommandExecutionMode::Trusted => {
                 let record = self.ensure_helper(&session_id)?;
                 let mapper = PathMapper::new(&self.project, &record.mountpoint);
-                let request = ExecRequest {
-                    argv: argv
-                        .into_iter()
-                        .map(|value| mapper.map_arg(&value))
-                        .collect(),
-                    cwd: Some(
-                        cwd.as_deref()
-                            .map(|path| mapper.map_path(path))
-                            .unwrap_or_else(|| record.mountpoint.clone()),
-                    ),
-                    env: env
-                        .map(|values| {
-                            values
-                                .into_iter()
-                                .map(|(key, value)| {
-                                    mapper.map_env(&key, &value).map(|value| (key, value))
-                                })
-                                .collect::<Result<Vec<_>>>()
-                        })
-                        .transpose()?,
-                };
+                let mut request = mapper.map_request(argv, cwd.as_deref(), env)?;
+                request.cwd.get_or_insert_with(|| record.mountpoint.clone());
                 if let Some(shell) = self
                     .trusted_shells
                     .lock()
@@ -552,12 +522,9 @@ impl Manager {
                 let record = self.ensure_helper(&session_id)?;
                 let layout = session_layout(&record)?;
                 let mapper = PathMapper::new(&self.project, &record.mountpoint);
-                let mut policy = self.policy(&meta)?;
-                policy.apply_execution_profile(execution_profile);
-                policy.apply_network_allow(&network_allow)?;
-                policy.apply_fs_grants(&fs_read_allow, &fs_write_allow)?;
-                execution_profile
-                    .ensure_backing_project_is_deniable(&record.mountpoint, &self.project)?;
+                let prepared = prepare(&self.policy(&meta)?)?;
+                prepared.ensure_backing_project_is_deniable(&record.mountpoint, &self.project)?;
+                let mut policy = prepared.policy;
                 let deny_paths: Vec<PathBuf> =
                     serde_json::from_slice(&fs::read(self.store(&session_id).join(DENY_PATHS))?)?;
                 let mut deny_paths: Vec<PathBuf> = deny_paths
@@ -577,23 +544,11 @@ impl Manager {
                         .deny
                         .push(path.to_string_lossy().into_owned());
                 }
-                let request = ExecRequest {
-                    argv: argv
-                        .into_iter()
-                        .map(|value| mapper.map_arg(&value))
-                        .collect(),
-                    cwd: cwd.as_deref().map(|path| mapper.map_path(path)),
-                    env: command_executor::capture_environment(env)
-                        .map(|values| {
-                            values
-                                .into_iter()
-                                .map(|(key, value)| {
-                                    mapper.map_env(&key, &value).map(|value| (key, value))
-                                })
-                                .collect::<Result<Vec<_>>>()
-                        })
-                        .transpose()?,
-                };
+                let request = mapper.map_request(
+                    argv,
+                    cwd.as_deref(),
+                    command_executor::capture_environment(env),
+                )?;
                 let spec = SessionSpec {
                     project: record.mountpoint.clone(),
                     host_project: Some(self.project.clone()),

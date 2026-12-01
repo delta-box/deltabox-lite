@@ -6,6 +6,7 @@ use super::engine::Manifest;
 use crate::capabilities::{Feature, PlatformCapabilities};
 use crate::coordinator::CommandExecutionMode;
 use crate::network::NetworkProxy;
+use crate::prepared_exec::{ExecGrants, PreparedExec};
 use crate::pathmap::PathMapper;
 use crate::policy::{NetworkMode, Policy};
 use crate::protocol::{ExecParams, ExecRequest, ExecResult, ExecutionProfile};
@@ -179,16 +180,16 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
     if params.execution_profile != ExecutionProfile::WorkspaceWrite {
         caps.require(Feature::ReadWriteProfile)?;
     }
-    // Network: this command's grants, then the proxy where one is needed. The
-    // policy it leaves behind names only what PSEC rules can express.
-    let mut policy = manifest.policy.clone();
-    policy.apply_network_allow(&params.network_allow)?;
-    // Filesystem: this command's exact rx/rwx grants, resolved and checked
-    // against the deny patterns. `apply_fs_grants` appends what it adds, so the
-    // grants are the entries past the standing policy's own.
-    policy.apply_fs_grants(&params.fs_read_allow, &params.fs_write_allow)?;
-    let granted_read = policy.filesystem.read[manifest.policy.filesystem.read.len()..].to_vec();
-    let granted_write = policy.filesystem.write[manifest.policy.filesystem.write.len()..].to_vec();
+    // This command's network approvals and exact rx/rwx grants, planned the
+    // same way as on Linux and macOS. What is left here is the translation:
+    // the proxy where one is needed, then PSEC rules for what they express.
+    let prepared = PreparedExec::build(&manifest.policy, ExecGrants::of(&params))?;
+    let PreparedExec {
+        mut policy,
+        granted_read,
+        granted_write,
+        ..
+    } = prepared;
     // PSEC rules express a non-loopback IP literal exactly; hostnames need
     // the proxy, and so do loopback entries, since the loopback exemption is
     // not per port. The proxy keeps them port-exact.
@@ -667,20 +668,6 @@ pub fn execute_trusted(manifest: &Manifest, params: ExecParams) -> Result<ExecRe
         ));
     }
     let mapper = PathMapper::new(&manifest.source, &manifest.view);
-    let cwd = mapper.map_path(params.cwd.as_deref().unwrap_or(&manifest.source));
-    let argv = params.argv.iter().map(|arg| mapper.map_arg(arg)).collect();
-    let env = params
-        .env
-        .map(|entries| {
-            entries
-                .into_iter()
-                .map(|(key, value)| mapper.map_env(&key, &value).map(|mapped| (key, mapped)))
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?;
-    crate::trusted::exec(ExecRequest {
-        argv,
-        cwd: Some(cwd),
-        env,
-    })
+    let cwd = params.cwd.unwrap_or_else(|| manifest.source.clone());
+    crate::trusted::exec(mapper.map_request(params.argv, Some(&cwd), params.env)?)
 }

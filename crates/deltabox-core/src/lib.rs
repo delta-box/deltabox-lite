@@ -31,6 +31,7 @@ pub mod network;
 pub(crate) mod owner;
 pub mod pathmap;
 pub mod policy;
+pub mod prepared_exec;
 #[cfg(target_os = "linux")]
 mod private_publish;
 #[cfg(not(windows))]

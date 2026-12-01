@@ -224,26 +224,12 @@ impl DurableSessionManager {
     pub fn exec(&self, params: ExecParams) -> Result<ExecResult> {
         let _lock = self.lock_running(&params.session_id)?;
         let working = self.working_dir(&params.session_id);
-        let mut policy = self.policy(&params.session_id)?;
-        policy.apply_execution_profile(params.execution_profile);
-        if self.execution_mode == CommandExecutionMode::Trusted && !params.network_allow.is_empty()
-        {
-            return Err(Error::Unsupported(
-                "network grants require deltabox isolation".into(),
-            ));
-        }
-        policy.apply_network_allow(&params.network_allow)?;
-        if self.execution_mode == CommandExecutionMode::Trusted
-            && !(params.fs_read_allow.is_empty() && params.fs_write_allow.is_empty())
-        {
-            return Err(Error::Unsupported(
-                "filesystem grants require deltabox isolation".into(),
-            ));
-        }
-        policy.apply_fs_grants(&params.fs_read_allow, &params.fs_write_allow)?;
-        params
-            .execution_profile
-            .ensure_backing_project_is_deniable(&working, &self.project)?;
+        let grants = crate::prepared_exec::ExecGrants::of(&params);
+        grants.check_execution(self.execution_mode)?;
+        let prepared =
+            crate::prepared_exec::PreparedExec::build(&self.policy(&params.session_id)?, grants)?;
+        prepared.ensure_backing_project_is_deniable(&working, &self.project)?;
+        let policy = prepared.policy;
         let cwd = params
             .cwd
             .as_deref()

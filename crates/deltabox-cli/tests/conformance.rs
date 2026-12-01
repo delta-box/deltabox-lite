@@ -323,8 +323,15 @@ impl Drop for Session {
     }
 }
 
+/// Scenarios run one at a time. They drive sessions in this process, and the
+/// Linux sandbox forks this process to start each command: a fork while
+/// another test thread holds a lock (the environment lock, say) can leave
+/// the child waiting on it forever.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Run `scenario` once per mode this host can run, and say which it skipped.
 fn each_mode(scenario: impl Fn(&Harness, FilesystemMode, &PlatformCapabilities)) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let h = Harness;
     let mut ran = 0;
     for mode in MODES {
@@ -521,13 +528,13 @@ fn per_exec_read_grants_last_one_command() {
 #[test]
 #[cfg_attr(windows, ignore = "requires native MXC PSEC and WinFsp; run explicitly on a supported Windows host")]
 fn real_toolchains_git_and_node() {
-    let h = Harness;
-    let git = h.tool("git").expect("git is required for the conformance suite");
-    let node = h.tool("node");
-    if node.is_none() {
-        eprintln!("node is not installed; skipping its part of the scenario");
-    }
     each_mode(|h, mode, caps| {
+        // Looked up under the serial lock, like every process this suite starts.
+        let git = h.tool("git").expect("git is required for the conformance suite");
+        let node = h.tool("node");
+        if node.is_none() {
+            eprintln!("node is not installed; skipping its part of the scenario");
+        }
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("repo");
         fs::create_dir(&project).unwrap();
