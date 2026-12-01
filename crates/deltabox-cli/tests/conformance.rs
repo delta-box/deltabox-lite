@@ -593,3 +593,11 @@ fn real_toolchains_git_and_node() {
         }
     });
 }
+
+/// The Linux FUSE layer hides the same project-internal directory that every
+/// engine reserves through `Policy::check_view_path`.
+#[cfg(target_os = "linux")]
+#[test]
+fn fuse_hides_the_reserved_internal_directory() {
+    assert_eq!(deltabox_core::policy::INTERNAL_DIR, deltafs_fuse::passthrough::INTERNAL_DIR);
+}

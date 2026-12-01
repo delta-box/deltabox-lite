@@ -1797,18 +1797,7 @@ fn relative_path(project: &Path, path: &Path) -> Result<PathBuf> {
     } else {
         path
     };
-    if relative.components().any(|component| {
-        matches!(
-            component,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        )
-    }) || relative
-        .components()
-        .next()
-        .is_some_and(|component| component.as_os_str() == ".deltabox")
-    {
-        return Err(Error::Backend("path is outside project".into()));
-    }
+    crate::policy::check_view_location(relative)?;
     Ok(relative.to_path_buf())
 }
 

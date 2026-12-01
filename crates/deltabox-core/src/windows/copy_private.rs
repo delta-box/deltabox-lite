@@ -112,31 +112,10 @@ fn draft_error(path: &str) -> Error {
     ))
 }
 
-/// Deny patterns compare case-insensitively with `/` separators on Windows.
-/// A path under a denied directory is denied too: the scans prune whole
-/// subtrees, so every other check must see the same set.
+/// The shared deny matcher (`Policy::path_is_denied`): case-insensitive on
+/// Windows, and a path under a denied directory is denied too.
 fn denied(policy: &Policy, key: &str) -> bool {
-    let path = key.replace('\\', "/");
-    let patterns: Vec<String> = policy
-        .filesystem
-        .deny
-        .iter()
-        .map(|pattern| pattern.replace('\\', "/").to_lowercase())
-        .collect();
-    let mut end = path.len();
-    loop {
-        let prefix = &path[..end];
-        if patterns
-            .iter()
-            .any(|pattern| crate::policy::deny_matches(pattern, prefix))
-        {
-            return true;
-        }
-        match prefix.rfind('/') {
-            Some(index) => end = index,
-            None => return false,
-        }
-    }
+    policy.path_is_denied(Path::new(key))
 }
 
 /// The view that diffs, conflicts and publication compare.
@@ -1779,7 +1758,7 @@ pub(crate) fn initialize(store: &Path, manifest: &Manifest) -> Result<()> {
             .collect();
         // Denied files and DeltaBox metadata never leave the project.
         copy_filtered(source, &accepted_dir, Path::new(""), &|key| {
-            key.split('\\').any(|part| part == ".deltabox") || denied(policy, key)
+            policy.view_path_denial(Path::new(key)).is_some()
         })?;
         copy_filtered(&accepted_dir, live_dir, Path::new(""), &|_| false)?;
         let accepted = scan(&accepted_dir, &tracked(policy))?;

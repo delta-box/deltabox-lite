@@ -586,20 +586,12 @@ impl Engine {
         Ok(target)
     }
 
-    fn check_policy_name(&self, relative: &str, _write: bool) -> Result<()> {
-        let normalized = relative.replace('\\', "/").to_lowercase();
-        if self
-            .manifest
+    /// The shared view-path check (`Policy::check_view_path`), as on Linux
+    /// and macOS: no Windows-only denials.
+    fn check_policy_name(&self, relative: &str, write: bool) -> Result<()> {
+        self.manifest
             .policy
-            .filesystem
-            .deny
-            .iter()
-            .any(|p| crate::policy::deny_matches(&p.replace('\\', "/").to_lowercase(), &normalized))
-            || normalized.split('/').any(|c| c == ".deltabox")
-        {
-            return Err(Error::Backend("path denied by filesystem policy".into()));
-        }
-        Ok(())
+            .check_view_path(Path::new(relative), write)
     }
 
     fn snapshot(&self, path: &Path, id: u64, suffix: &str) -> Result<(Snapshot, u64)> {

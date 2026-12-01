@@ -428,14 +428,7 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
             let Ok(relative) = entry.path().strip_prefix(manifest.live()) else {
                 return false;
             };
-            let normalized = relative.to_string_lossy().replace('\\', "/").to_lowercase();
-            !normalized.split('/').any(|part| part == ".deltabox")
-                && !manifest.policy.filesystem.deny.iter().any(|pattern| {
-                    crate::policy::deny_matches(
-                        &pattern.replace('\\', "/").to_lowercase(),
-                        &normalized,
-                    )
-                })
+            manifest.policy.view_path_denial(relative).is_none()
         });
     for entry in directories {
         let entry = entry.map_err(|e| Error::Backend(e.to_string()))?;

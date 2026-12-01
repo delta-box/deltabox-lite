@@ -30,6 +30,13 @@ Unreleased section below into the new version's section.
 - `fs.read` of a missing file in a Linux or macOS `copy-private` session now
   fails with "not found", like every other mode and Windows, instead of
   returning empty content.
+- Every filesystem engine (Linux FUSE, macOS APFS, Windows WinFsp and
+  copy-private) checks view paths with one `Policy::check_view_path`: paths
+  escaping the view and the project's `.deltabox` are refused the same way,
+  deny rules match case-insensitively on macOS as on Windows, and a path
+  under a denied directory is denied on every platform (a `dir/name` pattern
+  used to miss its children on Linux and macOS). Windows no longer reserves a
+  nested `.deltabox` directory, matching Linux and macOS.
 
 ## [0.5.0] - 2026-11-21
 

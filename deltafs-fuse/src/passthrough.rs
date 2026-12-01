@@ -22,7 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TTL: Duration = Duration::from_secs(60);
-const INTERNAL_DIR: &str = ".deltabox";
+/// Hidden at the mount root; deltabox-core keeps its state here
+/// (`deltabox_core::policy::INTERNAL_DIR` must name the same directory).
+pub const INTERNAL_DIR: &str = ".deltabox";
 
 #[derive(Debug)]
 struct InodeEntry {
