@@ -68,7 +68,10 @@ impl Mount {
         let mut e = engine
             .lock()
             .map_err(|_| Error::Backend("filesystem mutex poisoned".into()))?;
-        e.manifest.view = std::path::PathBuf::from(format!("{point}\\"));
+        // Nest the session view one level under the UNC share root (`\\deltabox\<id>\w`)
+        // so `CreateDirectoryW(view_root)` (e.g. Node/npm `mkdir(cwd, { recursive: true })`)
+        // reaches WinFsp and gets EEXIST instead of MUP's EPERM on a bare share root.
+        e.manifest.view = std::path::PathBuf::from(format!("{point}\\w"));
         e.save()?;
         Ok(mounted)
     }
