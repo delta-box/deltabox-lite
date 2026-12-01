@@ -424,8 +424,17 @@ __declspec(dllexport) NTSTATUS db_mount(const WCHAR *root,const WCHAR *view,cons
         /* Prefer a drive letter so cmd.exe and batch scripts (e.g. npm.cmd)
            keep the session view as their working directory instead of falling
            back to C:\Windows on a UNC path. */
-        status=pMount(db->fs,drive[0]?drive:L"*");
-        if(!NT_SUCCESS(status) && drive[0]) status=pMount(db->fs,L"*");
+        status=STATUS_UNSUCCESSFUL;
+        if(drive[0]) status=pMount(db->fs,drive);
+        if(!NT_SUCCESS(status)) {
+            DWORD used=GetLogicalDrives();
+            for(int i=25;i>=3;--i) {
+                if(used & (1u<<i)) continue;
+                WCHAR candidate[3]={(WCHAR)(L'A'+i),L':',0};
+                status=pMount(db->fs,candidate);
+                if(NT_SUCCESS(status)) break;
+            }
+        }
         if(!NT_SUCCESS(status)) status=pMount(db->fs,NULL);
         if(!NT_SUCCESS(status))fprintf(stderr,"WinFsp mount point: %08lx\n",(unsigned long)status);}
     if(NT_SUCCESS(status))status=pStart(db->fs,0);
