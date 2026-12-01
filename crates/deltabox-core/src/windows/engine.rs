@@ -665,6 +665,12 @@ impl Engine {
         }
         let path = self.path(relative, true)?;
         if relative.trim_matches(['/', '\\']).is_empty() {
+            if op == CREATE {
+                // `mkdir(view_root, { recursive: true })` (used by npm/Arborist)
+                // expects EEXIST (`ERROR_FILE_EXISTS`), not EPERM, for the
+                // already-existing volume root.
+                return Err(std::io::Error::from_raw_os_error(80).into());
+            }
             return Err(Error::Backend("cannot mutate the view root".into()));
         }
         let id = self.manifest.next_id;
