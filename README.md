@@ -81,9 +81,9 @@ anxiety about binary or large files.
 
 ## Demo
 
-Run a command, inspect its change set, and choose whether to keep or discard it:
-
-![deltabox-lite transaction demo](assets/deltabox-lite.gif)
+| Claude Code | DSH |
+| --- | --- |
+| [<img src="assets/claude-code-demo-poster.png" width="400">](assets/claude-code-demo.mp4) | [<img src="assets/dsh-todo-five-scenarios-poster.png" width="400">](assets/dsh-todo-five-scenarios.mp4) |
 
 ## Highlights
 
