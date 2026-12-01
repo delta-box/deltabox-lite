@@ -165,7 +165,7 @@ pub fn run(state: &Path) -> Result<()> {
             return Err(Error::SessionStopped(e.manifest.session_id.clone()));
         }
         if !e.manifest.trusted {
-            super::sandbox::available()?;
+            crate::backend::windows_mxc::MxcBackend::available()?;
         }
     }
     let mount = Mount::new(engine.clone())?;

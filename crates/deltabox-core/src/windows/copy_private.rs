@@ -47,6 +47,7 @@
 //!   exclude each other.
 use super::engine::{now_ms, remove, wide, write_json, Manifest, Metadata, Savepoint};
 use super::helper::lock;
+use crate::backend::windows_mxc::MxcBackend;
 use super::private::{self, Baseline, Fingerprint};
 use crate::changeset::{describe_change, Change, ChangeKind, DEFAULT_TEXT_SIZE_LIMIT};
 use crate::error::{ConflictReport, PathConflict};
@@ -912,7 +913,7 @@ impl Session {
         if params.argv.is_empty() {
             return Err(Error::InvalidPolicy("empty argv".into()));
         }
-        super::sandbox::available()?;
+        MxcBackend::available()?;
         let accepted = self.accepted_tree()?;
         let baseline = self.baseline()?.entries;
         self.hidden_roots_plain()?;
@@ -938,7 +939,7 @@ impl Session {
         })?;
         crash_point("copy_private_exec_marked");
         let outcome =
-            super::sandbox::execute(&self.manifest, params, &self.store).and_then(|result| {
+            MxcBackend::execute(&self.manifest, params, &self.store).and_then(|result| {
                 self.hidden_roots_plain()?;
                 validate(
                     &self.manifest.policy,

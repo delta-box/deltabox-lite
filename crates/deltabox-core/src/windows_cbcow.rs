@@ -3,6 +3,7 @@ use crate::protocol::*;
 use crate::windows::engine::{now_ms,write_json,Engine,Manifest,Savepoint};
 use crate::windows::copy_private;
 use crate::windows::helper;
+use crate::backend::windows_mxc::MxcBackend;
 use crate::{Error, Result};
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
@@ -72,7 +73,7 @@ impl Manager {
             crate::windows::durability::persist_directories(&self.created_state_dirs)?;
         }
         if self.command_execution == CommandExecutionMode::Sandboxed {
-            crate::windows::sandbox::available()?;
+            MxcBackend::available()?;
         }
         let _admission=helper::lock(&self.state.join("project.lock"),Duration::from_secs(30))?;
         self.check_through_owner()?;
@@ -148,7 +149,7 @@ impl Manager {
     pub(crate) fn start_copy_private(&self,policy:Option<&Path>)->Result<SessionInfo> {
         crate::capabilities::PlatformCapabilities::current(FilesystemMode::CopyPrivate,self.command_execution).check_start(DurabilityMode::Fast,None)?;
         let policy=match policy {Some(path)=>crate::policy::Policy::load(path)?,None=>crate::policy::Policy::default_agent()};
-        crate::windows::sandbox::check_network_policy(&policy)?;
+        MxcBackend::check_network_policy(&policy)?;
         let id=uuid::Uuid::new_v4().to_string();
         let store=self.store(&id)?;
         // The working copy lives under runtime, outside the state tree the sandbox denies.
@@ -284,9 +285,9 @@ impl Manager {
         helper::boundary(&store)?;
         let manifest=self.manifest(&id)?;
         let result=if manifest.trusted {
-            crate::windows::sandbox::execute_trusted(&manifest,p)
+            MxcBackend::execute_trusted(&manifest,p)
         } else {
-            crate::windows::sandbox::execute(&manifest,p,&store)
+            MxcBackend::execute(&manifest,p,&store)
         };
         // The closing boundary runs whatever the command did, a cancel
         // included; a failed boundary outranks the command's result.

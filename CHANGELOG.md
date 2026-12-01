@@ -49,6 +49,13 @@ Unreleased section below into the new version's section.
   `PathMapper::map_request` maps argv, cwd and environment into the view.
   The Linux, macOS, copy-private and Windows managers use them instead of
   their own copies.
+- Platform modules follow one naming scheme: the Windows sandbox is
+  `backend::windows_mxc::MxcBackend` (next to `backend::linux_sandlock` and
+  `backend::macos_seatbelt`), and the Linux CB-CoW manager is `linux_cbcow`
+  (next to `macos_cbcow` and `windows_cbcow`). The old paths
+  `deltabox_core::cbcow` and `deltabox_core::windows::sandbox` remain as
+  hidden aliases. Wire values (`isolation_provider`, `state_provider`) are
+  unchanged.
 
 ## [0.5.0] - 2026-11-21
 

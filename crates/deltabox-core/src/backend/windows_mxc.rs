@@ -2,7 +2,7 @@
 //! PSEC's directional egress/ingress rules, which take IP literals only;
 //! hostname allowlists and per-exec approvals go through the loopback proxy in
 //! `crate::network`, the one destination the rules then allow.
-use super::engine::Manifest;
+use crate::windows::engine::Manifest;
 use crate::capabilities::{Feature, PlatformCapabilities};
 use crate::coordinator::CommandExecutionMode;
 use crate::network::NetworkProxy;
@@ -26,6 +26,35 @@ use wxc_common::sandbox_process::{SandboxBackend, StdioMode};
 
 #[link(name = "advapi32")]
 extern "system" {}
+
+/// The Windows sandbox backend: Microsoft MXC (PSEC) AppContainer isolation,
+/// alongside `linux_sandlock::SandlockBackend` and
+/// `macos_seatbelt::SeatbeltBackend`. It translates a
+/// [`crate::prepared_exec::PreparedExec`] into PSEC rules and runs the
+/// command in the caller's process.
+pub struct MxcBackend;
+
+impl MxcBackend {
+    /// Whether this host has usable MXC PSEC.
+    pub fn available() -> Result<()> {
+        available()
+    }
+
+    /// Run one sandboxed command in the session view.
+    pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<ExecResult> {
+        execute(manifest, params, state)
+    }
+
+    /// Run one command with no sandbox (trusted execution), in the view.
+    pub fn execute_trusted(manifest: &Manifest, params: ExecParams) -> Result<ExecResult> {
+        execute_trusted(manifest, params)
+    }
+
+    /// Reject at session start what every exec would reject.
+    pub fn check_network_policy(policy: &Policy) -> Result<()> {
+        check_network_policy(policy)
+    }
+}
 
 pub fn available() -> Result<()> {
     if !BaseContainerRunner::is_process_security_environment_usable() {

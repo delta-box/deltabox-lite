@@ -7,8 +7,14 @@
 pub mod backend;
 pub mod cancel;
 pub mod capabilities;
+/// Linux CB-CoW session manager (FUSE). Named like `macos_cbcow` and
+/// `windows_cbcow`.
 #[cfg(target_os = "linux")]
-pub mod cbcow;
+pub mod linux_cbcow;
+/// Former name of [`linux_cbcow`].
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use linux_cbcow as cbcow;
 pub mod changeset;
 #[cfg(not(windows))]
 pub mod checkpoint;

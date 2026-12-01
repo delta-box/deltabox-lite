@@ -62,7 +62,7 @@ pub struct SessionCoordinator {
     #[cfg(windows)]
     windows_cbcow: crate::windows_cbcow::Manager,
     #[cfg(target_os = "linux")]
-    cbcow: crate::cbcow::Manager,
+    cbcow: crate::linux_cbcow::Manager,
     #[cfg(target_os = "macos")]
     macos_cbcow: crate::macos_cbcow::Manager,
 }
@@ -93,7 +93,7 @@ impl SessionCoordinator {
             options.command_execution,
         )?;
         #[cfg(target_os = "linux")]
-        let cbcow = crate::cbcow::Manager::new_with_execution_mode(
+        let cbcow = crate::linux_cbcow::Manager::new_with_execution_mode(
             &project,
             helper_bin.clone(),
             options.command_execution,
@@ -755,7 +755,7 @@ enum Route<'a> {
     #[cfg(windows)]
     WindowsCbcow(&'a crate::windows_cbcow::Manager),
     #[cfg(target_os = "linux")]
-    Cbcow(&'a crate::cbcow::Manager),
+    Cbcow(&'a crate::linux_cbcow::Manager),
     #[cfg(target_os = "macos")]
     MacosCbcow(&'a crate::macos_cbcow::Manager),
 }

@@ -8,4 +8,6 @@ mod engine_tests;
 pub mod helper;
 mod mount;
 mod private;
-pub mod sandbox;
+/// Former location of [`crate::backend::windows_mxc`].
+#[doc(hidden)]
+pub use crate::backend::windows_mxc as sandbox;
