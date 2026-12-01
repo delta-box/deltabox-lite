@@ -572,7 +572,7 @@ impl Engine {
                     ))
                 }
                 Ok(_) => {
-                    // NTFS 8.3 aliases must not bypass secret or .git rules.
+                    // NTFS 8.3 aliases must not bypass secret or .deltabox rules.
                     let actual = target.canonicalize()?;
                     let actual = actual
                         .strip_prefix(self.manifest.live())
@@ -586,7 +586,7 @@ impl Engine {
         Ok(target)
     }
 
-    fn check_policy_name(&self, relative: &str, write: bool) -> Result<()> {
+    fn check_policy_name(&self, relative: &str, _write: bool) -> Result<()> {
         let normalized = relative.replace('\\', "/").to_lowercase();
         if self
             .manifest
@@ -596,7 +596,6 @@ impl Engine {
             .iter()
             .any(|p| crate::policy::deny_matches(&p.replace('\\', "/").to_lowercase(), &normalized))
             || normalized.split('/').any(|c| c == ".deltabox")
-            || (write && normalized.split('/').any(|c| c == ".git"))
         {
             return Err(Error::Backend("path denied by filesystem policy".into()));
         }
@@ -666,6 +665,12 @@ impl Engine {
         }
         let path = self.path(relative, true)?;
         if relative.trim_matches(['/', '\\']).is_empty() {
+            if op == CREATE {
+                // `mkdir(view_root, { recursive: true })` (used by npm/Arborist)
+                // expects EEXIST (`ERROR_FILE_EXISTS`), not EPERM, for the
+                // already-existing volume root.
+                return Err(std::io::Error::from_raw_os_error(80).into());
+            }
             return Err(Error::Backend("cannot mutate the view root".into()));
         }
         let id = self.manifest.next_id;

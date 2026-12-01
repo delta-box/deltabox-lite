@@ -65,6 +65,14 @@ pub fn request(state: &Path, method: Method) -> Result<Value> {
         },
     )?;
     stream.write_all(b"\n")?;
+    stream.flush()?;
+    // Half-close the write side when this execution is cancelled so the helper
+    // observes EOF, kills the sandboxed command tree, finishes its boundary,
+    // and returns a response instead of leaving the process orphaned.
+    let cancel_stream = stream.try_clone()?;
+    let _cancel = crate::cancel::register(move || {
+        let _ = cancel_stream.shutdown(std::net::Shutdown::Write);
+    });
     let mut line = String::new();
     BufReader::new(stream)
         .take(32 * 1024 * 1024)
@@ -163,7 +171,11 @@ pub fn run(state: &Path) -> Result<()> {
             continue;
         }
         let stopping = matches!(request.method, Method::SessionStop(_));
-        let result = dispatch(&engine, &mount, state, request.method);
+        let result = if matches!(request.method, Method::SessionExec(_)) {
+            dispatch_cancellable(&engine, &mount, state, request.method, &stream)
+        } else {
+            dispatch(&engine, &mount, state, request.method)
+        };
         if matches!(&result, Err(Error::Io(_))) {
             let mut e = engine.lock().unwrap();
             if e.manifest.durable() {
@@ -199,6 +211,49 @@ pub fn run(state: &Path) -> Result<()> {
     drop(mount);
     let _ = fs::remove_file(state.join("ready.json"));
     Ok(())
+}
+
+fn dispatch_cancellable(
+    engine: &Arc<Mutex<Engine>>,
+    mount: &Mount,
+    state: &Path,
+    method: Method,
+    stream: &TcpStream,
+) -> Result<Value> {
+    let (_scope, handle) = crate::cancel::scope();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = stream.try_clone().ok().map(|mut peer| {
+        let handle = handle.clone();
+        let done = Arc::clone(&done);
+        let _ = peer.set_read_timeout(Some(Duration::from_millis(20)));
+        std::thread::spawn(move || {
+            let mut byte = [0u8; 1];
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                match peer.read(&mut byte) {
+                    Ok(0) => {
+                        handle.cancel();
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => {
+                        handle.cancel();
+                        break;
+                    }
+                }
+            }
+        })
+    });
+    let result = dispatch(engine, mount, state, method);
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(watcher) = watcher {
+        let _ = watcher.join();
+    }
+    result
 }
 
 fn dispatch(

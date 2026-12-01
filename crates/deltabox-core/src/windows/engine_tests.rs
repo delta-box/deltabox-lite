@@ -470,7 +470,9 @@ fn rejects_traversal_streams_secrets_and_metadata_writes() {
     for path in ["..\\outside", "a:stream", ".ENV", "sub\\secret.PEM"] {
         assert!(f.engine.path(path, false).is_err(), "{path}");
     }
-    assert!(f.engine.path(".git\\config", true).is_err());
+    assert!(f.engine.path(".deltabox\\session.json", true).is_err());
+    assert!(f.engine.path(".deltabox\\session.json", false).is_err());
+    assert!(f.engine.path(".git\\config", true).is_ok());
     assert!(f.engine.path(".git\\config", false).is_ok());
 }
 

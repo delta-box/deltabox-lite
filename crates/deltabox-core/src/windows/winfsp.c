@@ -22,6 +22,7 @@ typedef struct {
     BOOL writer;
     BOOL directory;
     BOOL delete_pending;
+    BOOL share_root;
 } DB_FILE;
 
 static HMODULE winfsp;
@@ -72,6 +73,16 @@ static NTSTATUS load_winfsp(void) {
     LOAD(pGuard,"FspFileSystemSetOperationGuardStrategyF");
 #undef LOAD
     return STATUS_SUCCESS;
+}
+
+static BOOL is_share_root_name(const WCHAR *name) {
+    return !name || name[0] == 0 || (name[0] == L'\\' && name[1] == 0);
+}
+static BOOL strip_work_prefix(const WCHAR *name, const WCHAR **inner) {
+    if (!name || name[0] != L'\\' || (name[1] != L'w' && name[1] != L'W')) return FALSE;
+    if (name[2] == 0) { *inner = L""; return TRUE; }
+    if (name[2] == L'\\') { *inner = name[3] ? name + 2 : L""; return TRUE; }
+    return FALSE;
 }
 
 static NTSTATUS join_path(DB_FS *db,const WCHAR *name,WCHAR **path) {
@@ -136,7 +147,15 @@ static NTSTATUS security_path(const WCHAR *path,PSECURITY_DESCRIPTOR descriptor,
 }
 
 static NTSTATUS security_name(FSP_FILE_SYSTEM *fs,PWSTR name,PUINT32 attributes,PSECURITY_DESCRIPTOR descriptor,SIZE_T *size) {
-    WCHAR *path; NTSTATUS status=make_path(owner(fs),name,FALSE,&path);
+    if (is_share_root_name(name)) {
+        DWORD attr=GetFileAttributesW(owner(fs)->root);
+        if (attr == INVALID_FILE_ATTRIBUTES) return last_error();
+        if (attributes) *attributes=attr;
+        return size ? security_path(owner(fs)->root,descriptor,size) : STATUS_SUCCESS;
+    }
+    const WCHAR *inner;
+    if (!strip_work_prefix(name,&inner)) return STATUS_OBJECT_NAME_NOT_FOUND;
+    WCHAR *path; NTSTATUS status=make_path(owner(fs),inner,FALSE,&path);
     if (!NT_SUCCESS(status)) return status;
     DWORD attr=GetFileAttributesW(path);
     if (attr == INVALID_FILE_ATTRIBUTES) status=last_error();
@@ -144,7 +163,7 @@ static NTSTATUS security_name(FSP_FILE_SYSTEM *fs,PWSTR name,PUINT32 attributes,
     free(path); return status;
 }
 
-typedef struct { DB_FS *db; PWSTR name; UINT32 options,access,attributes; PSECURITY_DESCRIPTOR sd; DB_FILE *file; } CREATE_ARGS;
+typedef struct { DB_FS *db; const WCHAR *name; UINT32 options,access,attributes; PSECURITY_DESCRIPTOR sd; DB_FILE *file; } CREATE_ARGS;
 static NTSTATUS create_action(void *opaque) {
     CREATE_ARGS *args=(CREATE_ARGS *)opaque; WCHAR *path;
     NTSTATUS status=join_path(args->db,args->name,&path); if (!NT_SUCCESS(status)) return status;
@@ -161,10 +180,14 @@ static NTSTATUS create_action(void *opaque) {
 static NTSTATUS create_file(FSP_FILE_SYSTEM *fs,PWSTR name,UINT32 options,UINT32 access,UINT32 attributes,
     PSECURITY_DESCRIPTOR sd,UINT64 allocation,PVOID *context,FSP_FSCTL_FILE_INFO *info) {
     (void)allocation;
+    if (is_share_root_name(name)) return STATUS_OBJECT_NAME_COLLISION;
+    const WCHAR *inner;
+    if (!strip_work_prefix(name,&inner)) return STATUS_ACCESS_DENIED;
+    if (!inner[0]) return STATUS_OBJECT_NAME_COLLISION;
     DB_FILE *file=(DB_FILE *)calloc(1,sizeof(*file)); if (!file) return STATUS_INSUFFICIENT_RESOURCES;
     file->owner=owner(fs);
-    CREATE_ARGS args={owner(fs),name,options,access,attributes,sd,file};
-    NTSTATUS status=db_mutate(owner(fs)->engine,2,name,NULL,0,0,create_action,&args,&file->handle);
+    CREATE_ARGS args={owner(fs),inner,options,access,attributes,sd,file};
+    NTSTATUS status=db_mutate(owner(fs)->engine,2,inner,NULL,0,0,create_action,&args,&file->handle);
     if (!NT_SUCCESS(status)) { if (file->handle && file->handle != INVALID_HANDLE_VALUE) CloseHandle(file->handle); free(file); return status; }
     file->writer=writable(access); if (file->writer) InterlockedIncrement(&file->owner->writers);
     *context=file; return file_info(file->handle,info);
@@ -172,7 +195,20 @@ static NTSTATUS create_file(FSP_FILE_SYSTEM *fs,PWSTR name,UINT32 options,UINT32
 
 static NTSTATUS open_file(FSP_FILE_SYSTEM *fs,PWSTR name,UINT32 options,UINT32 access,PVOID *context,FSP_FSCTL_FILE_INFO *info) {
     (void)options;
-    WCHAR *path; NTSTATUS status=make_path(owner(fs),name,writable(access),&path); if (!NT_SUCCESS(status)) return status;
+    if (is_share_root_name(name)) {
+        if (writable(access)) return STATUS_ACCESS_DENIED;
+        HANDLE h=CreateFileW(owner(fs)->root,access,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OVERLAPPED|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+        if (h == INVALID_HANDLE_VALUE) return last_error();
+        NTSTATUS status=file_info(h,info);
+        if (!NT_SUCCESS(status)) { CloseHandle(h); return status; }
+        DB_FILE *file=(DB_FILE *)calloc(1,sizeof(*file)); if (!file) { CloseHandle(h); return STATUS_INSUFFICIENT_RESOURCES; }
+        file->handle=h; file->owner=owner(fs); file->directory=TRUE; file->share_root=TRUE;
+        *context=file; return STATUS_SUCCESS;
+    }
+    const WCHAR *inner;
+    if (!strip_work_prefix(name,&inner)) return STATUS_OBJECT_NAME_NOT_FOUND;
+    WCHAR *path; NTSTATUS status=make_path(owner(fs),inner,writable(access),&path); if (!NT_SUCCESS(status)) return status;
     HANDLE h=CreateFileW(path,access,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OVERLAPPED|FILE_FLAG_OPEN_REPARSE_POINT|(owner(fs)->strict?FILE_FLAG_WRITE_THROUGH:0),NULL);
     free(path); if (h == INVALID_HANDLE_VALUE) return last_error();
@@ -295,13 +331,15 @@ static NTSTATUS delete_action(void *opaque) {
 }
 static NTSTATUS set_delete(FSP_FILE_SYSTEM *fs,PVOID context,PWSTR name,BOOLEAN remove) {
     DB_FILE *file=(DB_FILE *)context;
+    const WCHAR *inner;
+    if (file->share_root || !strip_work_prefix(name,&inner) || !inner[0]) return STATUS_ACCESS_DENIED;
     if (!remove) {
         // Cancelling deletion is safe: the retained undo restores the same object.
         DELETE_ARGS args={file,FALSE}; file->delete_pending=FALSE; return delete_action(&args);
     }
     if (file->delete_pending) return STATUS_SUCCESS;
     DELETE_ARGS args={file,TRUE};
-    NTSTATUS status=db_mutate(owner(fs)->engine,4,name,NULL,0,0,delete_action,&args,&file->handle);
+    NTSTATUS status=db_mutate(owner(fs)->engine,4,inner,NULL,0,0,delete_action,&args,&file->handle);
     if (NT_SUCCESS(status)) file->delete_pending=TRUE;
     return status;
 }
@@ -318,9 +356,15 @@ static NTSTATUS rename_action(void *opaque) {
     free(info); free(path); return status;
 }
 static NTSTATUS rename_file(FSP_FILE_SYSTEM *fs,PVOID context,PWSTR name,PWSTR target,BOOLEAN replace) {
-    if (!_wcsicmp(name,target)) return STATUS_NOT_SUPPORTED;
-    RENAME_ARGS args={(DB_FILE *)context,target,replace};
-    return db_mutate(owner(fs)->engine,5,name,target,0,0,rename_action,&args,&args.file->handle);
+    DB_FILE *file=(DB_FILE *)context;
+    const WCHAR *inner_name,*inner_target;
+    if (file->share_root || !strip_work_prefix(name,&inner_name) || !inner_name[0]
+        || !strip_work_prefix(target,&inner_target) || !inner_target[0]) {
+        return STATUS_ACCESS_DENIED;
+    }
+    if (!_wcsicmp(inner_name,inner_target)) return STATUS_NOT_SUPPORTED;
+    RENAME_ARGS args={file,inner_target,replace};
+    return db_mutate(owner(fs)->engine,5,inner_name,inner_target,0,0,rename_action,&args,&args.file->handle);
 }
 
 static NTSTATUS get_info(FSP_FILE_SYSTEM *fs,PVOID context,FSP_FSCTL_FILE_INFO *info) {
@@ -337,7 +381,9 @@ static NTSTATUS flush(FSP_FILE_SYSTEM *fs,PVOID context,FSP_FSCTL_FILE_INFO *inf
     return file_info(file->handle,info);
 }
 static NTSTATUS get_security(FSP_FILE_SYSTEM *fs,PVOID context,PSECURITY_DESCRIPTOR descriptor,SIZE_T *size) {
-    (void)fs; DB_FILE *file=(DB_FILE *)context; WCHAR *name,*path;
+    (void)fs; DB_FILE *file=(DB_FILE *)context;
+    if (file->share_root) return security_path(file->owner->root,descriptor,size);
+    WCHAR *name,*path;
     NTSTATUS status=current_name(file,&name); if (!NT_SUCCESS(status)) return status;
     status=make_path(file->owner,name,FALSE,&path); free(name); if (!NT_SUCCESS(status)) return status;
     status=security_path(path,descriptor,size); free(path); return status;
@@ -348,7 +394,23 @@ static int compare_entries(const void *left,const void *right) {
     return CompareStringOrdinal(((const DIR_ENTRY *)left)->data.cFileName,-1,((const DIR_ENTRY *)right)->data.cFileName,-1,TRUE)-CSTR_EQUAL;
 }
 static NTSTATUS read_directory(FSP_FILE_SYSTEM *fs,PVOID context,PWSTR pattern,PWSTR marker,PVOID buffer,ULONG length,PULONG transferred) {
-    (void)pattern; DB_FILE *file=(DB_FILE *)context; WCHAR *name,*path;
+    (void)pattern; DB_FILE *file=(DB_FILE *)context;
+    if (file->share_root) {
+        *transferred=0;
+        BOOL exhausted=TRUE;
+        if (!marker || CompareStringOrdinal(L"w",-1,marker,-1,TRUE)==CSTR_GREATER_THAN) {
+            union { FSP_FSCTL_DIR_INFO align; BYTE bytes[sizeof(FSP_FSCTL_DIR_INFO)+16]; } entry={0};
+            FSP_FSCTL_DIR_INFO *di=(FSP_FSCTL_DIR_INFO *)entry.bytes;
+            di->Size=(UINT16)(FIELD_OFFSET(FSP_FSCTL_DIR_INFO,FileNameBuf)+sizeof(WCHAR));
+            di->FileNameBuf[0]=L'w';
+            NTSTATUS status=file_info(file->handle,&di->FileInfo);
+            if (!NT_SUCCESS(status)) return status;
+            if (!pAddDir(di,buffer,length,transferred)) exhausted=FALSE;
+        }
+        if (exhausted) pAddDir(NULL,buffer,length,transferred);
+        return STATUS_SUCCESS;
+    }
+    WCHAR *name,*path;
     NTSTATUS status=current_name(file,&name); if (!NT_SUCCESS(status)) return status;
     status=make_path(owner(fs),name,FALSE,&path); if (!NT_SUCCESS(status)) {free(name);return status;}
     size_t plen=wcslen(path), capacity=32,count=0;
