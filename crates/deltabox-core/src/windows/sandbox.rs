@@ -54,6 +54,28 @@ fn unicode(path: &Path) -> Result<String> {
     })
 }
 
+fn pathext() -> Vec<String> {
+    let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    let exts: Vec<String> = raw
+        .split(';')
+        .filter_map(|ext| {
+            let trimmed = ext.trim().trim_start_matches('.');
+            (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+        })
+        .collect();
+    if exts.is_empty() {
+        vec!["com".into(), "exe".into(), "bat".into(), "cmd".into()]
+    } else {
+        exts
+    }
+}
+
+fn is_batch_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
 fn resolve_program(program: &str, cwd: &Path) -> Result<PathBuf> {
     let input = Path::new(program);
     let mut candidates = Vec::new();
@@ -68,15 +90,24 @@ fn resolve_program(program: &str, cwd: &Path) -> Result<PathBuf> {
             candidates.push(directory.join(input));
         }
     }
+    let extensions = pathext();
     for path in candidates {
+        if path.extension().is_some() {
+            if path.is_file() {
+                return Ok(path);
+            }
+            continue;
+        }
+        // Prefer PATHEXT executables (e.g. `npm.cmd` over the extensionless
+        // POSIX shell shim `npm`, which fails CreateProcess with error 193).
+        for ext in &extensions {
+            let candidate = path.with_extension(ext);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
         if path.is_file() {
             return Ok(path);
-        }
-        if path.extension().is_none() {
-            let exe = path.with_extension("exe");
-            if exe.is_file() {
-                return Ok(exe);
-            }
         }
     }
     Err(Error::Backend(format!(
@@ -169,8 +200,32 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
             }
         })
         .collect::<Result<_>>()?;
+    let bare_name = !Path::new(&argv[0]).is_absolute() && Path::new(&argv[0]).components().count() == 1;
     let program = resolve_program(&argv[0], &cwd)?;
-    argv[0] = unicode(&program)?;
+    if is_batch_script(&program) {
+        let cmd = std::env::var_os("COMSPEC")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                std::env::var_os("SystemRoot")
+                    .map(|root| PathBuf::from(root).join("System32\\cmd.exe"))
+            })
+            .ok_or_else(|| Error::Backend("cmd.exe not found for Windows batch script".into()))?;
+        let script = if bare_name {
+            program
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .unwrap_or(unicode(&program)?)
+        } else {
+            unicode(&program)?
+        };
+        let rest = argv.split_off(1);
+        argv = vec![unicode(&cmd)?, "/d".into(), "/c".into(), script];
+        argv.extend(rest);
+    } else {
+        argv[0] = unicode(&program)?;
+    }
     let mut env = BTreeMap::new();
     for key in [
         "PATH",
@@ -207,14 +262,27 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
     }
     let home = manifest.scratch.join("home");
     let tmp = manifest.scratch.join("tmp");
+    let appdata = manifest.scratch.join("appdata");
+    let npm_cache = manifest.scratch.join("npm-cache");
     std::fs::create_dir_all(&home)?;
     std::fs::create_dir_all(&tmp)?;
+    std::fs::create_dir_all(&appdata)?;
+    std::fs::create_dir_all(&npm_cache)?;
     for key in ["HOME", "USERPROFILE"] {
         env.insert(key.into(), unicode(&home)?);
     }
     for key in ["TMP", "TEMP"] {
         env.insert(key.into(), unicode(&tmp)?);
     }
+    env.insert("APPDATA".into(), unicode(&appdata)?);
+    env.entry("NPM_CONFIG_CACHE".into())
+        .or_insert(unicode(&npm_cache)?);
+    // Node.js module resolution calls `fs.realpathSync` (`lstat 'C:\'`) unless
+    // symlinks are preserved; PSEC denies `lstat` on the drive root `C:\`.
+    env.entry("NODE_PRESERVE_SYMLINKS".into())
+        .or_insert_with(|| "1".into());
+    env.entry("NODE_PRESERVE_SYMLINKS_MAIN".into())
+        .or_insert_with(|| "1".into());
     // Proxy-aware clients find the proxy through the standard variables; the
     // keys are upper-cased like every other entry, which Windows treats as
     // case-insensitive anyway.

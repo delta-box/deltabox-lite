@@ -749,7 +749,32 @@ fn cancel_on_termination() -> deltabox_core::cancel::Scope {
     scope
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn cancel_on_termination() -> deltabox_core::cancel::Scope {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    static SIGNALLED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> i32 {
+        if SIGNALLED.swap(true, Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+        1
+    }
+    let (scope, handle) = deltabox_core::cancel::scope();
+    // SAFETY: `on_ctrl` matches `PHANDLER_ROUTINE` and only updates an atomic.
+    unsafe {
+        SetConsoleCtrlHandler(Some(on_ctrl), 1);
+    }
+    std::thread::spawn(move || {
+        while !SIGNALLED.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        handle.cancel();
+    });
+    scope
+}
+
+#[cfg(not(any(unix, windows)))]
 fn cancel_on_termination() {}
 
 fn split_env(s: &str) -> anyhow::Result<(String, String)> {
