@@ -9,6 +9,16 @@ Unreleased section below into the new version's section.
 
 ## [Unreleased]
 
+### Added
+
+- `deltabox_core::capabilities::PlatformCapabilities`: one table of what each
+  `(os, fs_mode, execution_mode)` genuinely cannot do, used by preflight
+  checks, `degraded_protections` and the conformance tests.
+- A cross-platform conformance suite (`tests/conformance.rs`) that runs the
+  same scenarios in every filesystem mode on Linux, macOS and Windows: file
+  transactions, real-sleep cancellation, live streaming and `pid`, background
+  cleanup, per-exec read grants, and git/Node workflows.
+
 ### Fixed
 
 - Windows `cbcow-through` and `cbcow-private` commands now run in the caller
@@ -17,6 +27,9 @@ Unreleased section below into the new version's section.
   helper only serves the view and the transaction boundaries around a command.
 - Windows `spawn()` reports the sandboxed command's `pid` in every mode,
   `copy-private` included.
+- `fs.read` of a missing file in a Linux or macOS `copy-private` session now
+  fails with "not found", like every other mode and Windows, instead of
+  returning empty content.
 
 ## [0.5.0] - 2026-11-21
 

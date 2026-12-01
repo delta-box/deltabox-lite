@@ -301,7 +301,16 @@ impl DurableSessionManager {
                 }
                 std::fs::read(path)?
             }
-            None => Vec::new(),
+            // A missing file is an error, as in every CB-CoW mode and on
+            // Windows: an empty read would be indistinguishable from an
+            // empty file.
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("fs.read: {} does not exist", rel.display()),
+                )
+                .into())
+            }
         };
         Ok(bytes)
     }

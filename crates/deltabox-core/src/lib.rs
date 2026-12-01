@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod cancel;
+pub mod capabilities;
 #[cfg(target_os = "linux")]
 pub mod cbcow;
 pub mod changeset;
