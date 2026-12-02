@@ -214,7 +214,15 @@ fn read(path: &Path) -> String {
 /// sandbox always lets commands read `/tmp`.
 fn scratch(test: &str, mode: &str) -> PathBuf {
     // One tree per test and mode: the tests run in parallel.
-    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fs-grants-{test}-{mode}-{}", std::process::id()));
+    // On Linux, sandboxed commands can read `/tmp`, so place the tree under the
+    // target directory. On Windows, `%TEMP%` (`C:\Users\...\Temp`) is denied by
+    // MXC PSEC unless granted, and avoids secondary/non-PSEC build drives like `D:`.
+    let parent = if cfg!(windows) && !std::env::temp_dir().to_string_lossy().contains(' ') {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+    };
+    let base = parent.join(format!("fs-grants-{test}-{mode}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("out")).unwrap();
     std::fs::create_dir_all(base.join("other")).unwrap();

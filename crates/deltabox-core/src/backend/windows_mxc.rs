@@ -75,15 +75,63 @@ pub fn available() -> Result<()> {
     Ok(())
 }
 
+fn rewrite_dos_device_target(target: &str, path: &str) -> Option<String> {
+    let rest = path.get(2..)?;
+    if let Some(unc) = target.strip_prefix("\\??\\UNC\\") {
+        let prefix = format!("\\\\{}", unc.trim_end_matches('\\'));
+        return Some(format!("{prefix}{rest}"));
+    }
+    let local = target.strip_prefix("\\??\\")?;
+    let lbytes = local.as_bytes();
+    if lbytes.len() >= 2 && lbytes[0].is_ascii_alphabetic() && lbytes[1] == b':' {
+        let prefix = local.trim_end_matches('\\');
+        return Some(format!("{prefix}{rest}"));
+    }
+    None
+}
+
+/// Resolve per-session DOS `subst` / `DefineDosDevice` drive mappings (whose
+/// NT target starts with `\??\C:\...`) to their underlying path so the SYSTEM
+/// PSEC broker does not fail with `ERROR_INVALID_DRIVE (0x8007000F)`.
+fn resolve_subst_drive(mut path: String) -> String {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    for _ in 0..4 {
+        let bytes = path.as_bytes();
+        if !(bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/'))
+        {
+            break;
+        }
+        let device = [bytes[0] as u16, b':' as u16, 0];
+        let mut buf = vec![0u16; 32768];
+        let len = unsafe { QueryDosDeviceW(device.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
+            as usize;
+        if len == 0 {
+            break;
+        }
+        let slice = &buf[..len.min(buf.len())];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let target = String::from_utf16_lossy(&slice[..end]);
+        match rewrite_dos_device_target(&target, &path) {
+            Some(resolved) => path = resolved,
+            None => break,
+        }
+    }
+    path
+}
+
 fn unicode(path: &Path) -> Result<String> {
     let value = path
         .to_str()
         .ok_or_else(|| Error::Unsupported("MXC requires Unicode paths".into()))?;
-    Ok(if let Some(unc) = value.strip_prefix("\\\\?\\UNC\\") {
+    let stripped = if let Some(unc) = value.strip_prefix("\\\\?\\UNC\\") {
         format!("\\\\{unc}")
     } else {
         value.strip_prefix("\\\\?\\").unwrap_or(value).to_owned()
-    })
+    };
+    Ok(resolve_subst_drive(stripped))
 }
 
 fn pathext() -> Vec<String> {
@@ -519,7 +567,14 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
     let mut logger = Logger::new(Mode::Buffer);
     let mut process = BaseContainerRunner::new()
         .spawn(&request, &mut logger, StdioMode::Pipes)
-        .map_err(|e| Error::Backend(format!("MXC launch failed: {}", e.error_message)))?;
+        .map_err(|e| {
+            let hint = if e.error_message.to_ascii_lowercase().contains("0x8007000f") {
+                " (ERROR_INVALID_DRIVE: MXC PSEC rejected a drive or subst/secondary volume path in policy)"
+            } else {
+                ""
+            };
+            Error::Backend(format!("MXC launch failed: {}{hint}", e.error_message))
+        })?;
     // Report the pid as soon as the command exists, like Linux and macOS.
     crate::stdio::started(process.id());
     drop(process.take_stdin());
@@ -707,4 +762,72 @@ pub fn execute_trusted(manifest: &Manifest, params: ExecParams) -> Result<ExecRe
     let mapper = PathMapper::new(&manifest.source, &manifest.view);
     let cwd = params.cwd.unwrap_or_else(|| manifest.source.clone());
     crate::trusted::exec(mapper.map_request(params.argv, Some(&cwd), params.env)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_subst_and_verbatim_paths() {
+        assert_eq!(
+            unicode(Path::new(r"\\?\UNC\server\share\dir")).unwrap(),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
+            rewrite_dos_device_target(r"\??\C:\Users\runner\work", r"D:\repo\file.txt").as_deref(),
+            Some(r"C:\Users\runner\work\repo\file.txt")
+        );
+        assert_eq!(
+            rewrite_dos_device_target(r"\??\UNC\server\share", r"Z:\dir").as_deref(),
+            Some(r"\\server\share\dir")
+        );
+        assert_eq!(
+            rewrite_dos_device_target(r"\Device\HarddiskVolume2", r"D:\a"),
+            None
+        );
+    }
+
+    #[test]
+    fn log_drive_diagnostics_for_c_and_d() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetDriveTypeW, GetVolumeInformationW, QueryDosDeviceW,
+        };
+        for letter in ['C', 'D'] {
+            let dev = [letter as u16, b':' as u16, 0];
+            let mut dos_buf = vec![0u16; 1024];
+            let dos_len =
+                unsafe { QueryDosDeviceW(dev.as_ptr(), dos_buf.as_mut_ptr(), dos_buf.len() as u32) }
+                    as usize;
+            let dos = if dos_len > 0 {
+                let s = &dos_buf[..dos_len.min(dos_buf.len())];
+                let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+                String::from_utf16_lossy(&s[..end])
+            } else {
+                format!("err={}", std::io::Error::last_os_error())
+            };
+            let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+            let dtype = unsafe { GetDriveTypeW(root.as_ptr()) };
+            let mut fs_buf = [0u16; 64];
+            let ok = unsafe {
+                GetVolumeInformationW(
+                    root.as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    fs_buf.as_mut_ptr(),
+                    fs_buf.len() as u32,
+                )
+            };
+            let fs_name = if ok != 0 {
+                let end = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+                String::from_utf16_lossy(&fs_buf[..end])
+            } else {
+                format!("err={}", std::io::Error::last_os_error())
+            };
+            eprintln!("drive {letter}: dos={dos:?} type={dtype} fs={fs_name:?}");
+        }
+    }
 }
