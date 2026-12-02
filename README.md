@@ -82,8 +82,9 @@ anxiety about binary or large files.
 ## Demo
 
 | Claude Code | DSH |
-| --- | --- |
-| [<img src="assets/claude-code-demo-poster.png" width="400">](assets/claude-code-demo.mp4) | [<img src="assets/dsh-todo-five-scenarios-poster.png" width="400">](assets/dsh-todo-five-scenarios.mp4) |
+| :---: | :---: |
+| <img src="assets/claude-code-demo.webp" width="420" alt="Claude Code sandbox demo"> | <img src="assets/dsh-todo-five-scenarios.webp" width="420" alt="DSH sandbox demo"> |
+| [Full 1080p MP4](assets/claude-code-demo.mp4) | [Full 1080p MP4](assets/dsh-todo-five-scenarios.mp4) |
 
 ## Highlights
 
