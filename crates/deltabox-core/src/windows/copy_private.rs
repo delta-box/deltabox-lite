@@ -1034,12 +1034,15 @@ impl Session {
         }
         self.check_ancestors(&relative)?;
         let target = self.live().join(&relative);
+        // A missing file is an error, as in every other mode: an empty read
+        // would be indistinguishable from an empty file.
         let m = match fs::symlink_metadata(&target) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(FsReadResult {
-                    content_base64: String::new(),
-                    size: 0,
-                });
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("fs.read: {} does not exist", slash(&relative)),
+                )
+                .into());
             }
             other => other?,
         };

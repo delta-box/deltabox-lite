@@ -341,6 +341,17 @@ pub(super) fn copy_tree_durable(source: &Path, target: &Path, durable: bool) -> 
         }
     } else {
         durability::create_directories(target.parent().unwrap(), durable)?;
+        // Windows refuses to overwrite a read-only file (git marks its objects
+        // read-only); the copy brings the source's attributes back below.
+        if let Ok(existing) = fs::symlink_metadata(target) {
+            if existing.file_attributes() & 1 != 0
+                && unsafe {
+                    SetFileAttributesW(wide(target).as_ptr(), existing.file_attributes() & !1)
+                } == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
         fs::copy(source, target)?;
     }
     Metadata::read(source)?.restore_durable(target, durable)?;

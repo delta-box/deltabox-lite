@@ -598,9 +598,15 @@ fn real_toolchains_git_and_node() {
             );
             assert!(s.view_file("node.txt").unwrap().starts_with('v'), "{mode:?}");
         }
-        s.coordinator
+        if let Err(error) = s
+            .coordinator
             .commit(CommitParams { session_id: s.id.clone(), checkpoint: None, ours: false })
-            .unwrap();
+        {
+            panic!(
+                "{mode:?}: commit after git failed: {error}\nread-only files under the project and the session runtime:\n{}",
+                read_only_files(&[s.project.as_path(), &s.root.path().join("runtime"), &s.root.path().join("state")])
+            );
+        }
         assert_eq!(s.host_file("a.txt").as_deref(), Some("v2"), "{mode:?}");
         let host_git = |args: &[&str]| {
             let out = Command::new(&git).current_dir(&s.project).args(args).output().unwrap();
@@ -622,4 +628,26 @@ fn real_toolchains_git_and_node() {
 #[test]
 fn fuse_hides_the_reserved_internal_directory() {
     assert_eq!(deltabox_core::policy::INTERNAL_DIR, deltafs_fuse::passthrough::INTERNAL_DIR);
+}
+
+/// Every read-only file under `roots`, one per line, for failure messages:
+/// git marks its objects read-only, which Windows refuses to overwrite or
+/// delete without clearing the attribute first.
+fn read_only_files(roots: &[&Path]) -> String {
+    let mut found = Vec::new();
+    let mut stack: Vec<PathBuf> = roots.iter().map(|root| root.to_path_buf()).collect();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.permissions().readonly() {
+                found.push(path.display().to_string());
+            }
+        }
+    }
+    found.sort();
+    found.join("\n")
 }

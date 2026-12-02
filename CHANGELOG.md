@@ -36,8 +36,8 @@ Unreleased section below into the new version's section.
   helper only serves the view and the transaction boundaries around a command.
 - Windows `spawn()` reports the sandboxed command's `pid` in every mode,
   `copy-private` included.
-- `fs.read` of a missing file in a Linux or macOS `copy-private` session now
-  fails with "not found", like every other mode and Windows, instead of
+- `fs.read` of a missing file in a `copy-private` session (Linux, macOS and
+  Windows) now fails with "not found", like the CB-CoW modes, instead of
   returning empty content.
 - Every filesystem engine (Linux FUSE, macOS APFS, Windows WinFsp and
   copy-private) checks view paths with one `Policy::check_view_path`: paths
