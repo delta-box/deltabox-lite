@@ -3,6 +3,7 @@ use crate::protocol::*;
 use crate::windows::engine::{now_ms,write_json,Engine,Manifest,Savepoint};
 use crate::windows::copy_private;
 use crate::windows::helper;
+use crate::backend::windows_mxc::MxcBackend;
 use crate::{Error, Result};
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
@@ -65,15 +66,14 @@ impl Manager {
         if mode == FilesystemMode::CopyPrivate {
             return Err(Error::Unsupported("use start_copy_private for copy-private sessions".into()));
         }
-        if group.is_some() {return Err(Error::Unsupported("Windows group commit is not implemented".into()));}
+        crate::capabilities::PlatformCapabilities::current(mode,self.command_execution).check_start(durability,group)?;
         if durability==DurabilityMode::Strict {
-            if mode!=FilesystemMode::CbcowPrivate {return Err(Error::Unsupported("Windows strict durability requires cbcow-private".into()));}
             crate::windows::durability::qualify(&self.project)?;
             crate::windows::durability::qualify(&self.state)?;
             crate::windows::durability::persist_directories(&self.created_state_dirs)?;
         }
         if self.command_execution == CommandExecutionMode::Sandboxed {
-            crate::windows::sandbox::available()?;
+            MxcBackend::available()?;
         }
         let _admission=helper::lock(&self.state.join("project.lock"),Duration::from_secs(30))?;
         self.check_through_owner()?;
@@ -147,11 +147,9 @@ impl Manager {
     /// no WinFsp mount or helper process. Like cbcow-private it shares
     /// admission, so it waits for a through session but does not block siblings.
     pub(crate) fn start_copy_private(&self,policy:Option<&Path>)->Result<SessionInfo> {
-        if self.command_execution == CommandExecutionMode::Trusted {
-            return Err(Error::Unsupported("Windows trusted execution currently requires a CB-CoW filesystem mode".into()));
-        }
+        crate::capabilities::PlatformCapabilities::current(FilesystemMode::CopyPrivate,self.command_execution).check_start(DurabilityMode::Fast,None)?;
         let policy=match policy {Some(path)=>crate::policy::Policy::load(path)?,None=>crate::policy::Policy::default_agent()};
-        crate::windows::sandbox::check_network_policy(&policy)?;
+        MxcBackend::check_network_policy(&policy)?;
         let id=uuid::Uuid::new_v4().to_string();
         let store=self.store(&id)?;
         // The working copy lives under runtime, outside the state tree the sandbox denies.
@@ -275,7 +273,26 @@ impl Manager {
     pub fn exec(&self,p:ExecParams)->Result<ExecResult> {
         let id=p.session_id.clone();
         if let Some(mut session)=self.copy_session(&id)? {return session.exec(p);}
-        self.call(&id,Method::SessionExec(p))
+        // The command runs here, in the caller, as on Linux and macOS: its
+        // output streams to `spawn()`, its pid is reported, and a cancel ends
+        // it in this process. The helper only serves the WinFsp view and the
+        // transaction boundaries around the command. The operation lock is
+        // held throughout, so commit, abort and checkpoint wait for the
+        // command and its closing boundary.
+        let store=self.store(&id)?;
+        let _operation=helper::lock(&store.join("operation.lock"),Duration::from_secs(660))?;
+        self.ensure_helper(&id)?;
+        helper::boundary(&store)?;
+        let manifest=self.manifest(&id)?;
+        let result=if manifest.trusted {
+            MxcBackend::execute_trusted(&manifest,p)
+        } else {
+            MxcBackend::execute(&manifest,p,&store)
+        };
+        // The closing boundary runs whatever the command did, a cancel
+        // included; a failed boundary outranks the command's result.
+        helper::boundary(&store)?;
+        result
     }
     pub fn read_file(&self,id:&str,path:&Path)->Result<FsReadResult> {
         if let Some(mut session)=self.copy_session(id)? {return session.read_file(path);}

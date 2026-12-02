@@ -102,6 +102,9 @@ pub mod macos_seatbelt;
 #[cfg(target_os = "macos")]
 pub use macos_seatbelt::SeatbeltBackend as DefaultBackend;
 
+#[cfg(windows)]
+pub mod windows_mxc;
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub mod stub;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

@@ -2,8 +2,11 @@
 //! PSEC's directional egress/ingress rules, which take IP literals only;
 //! hostname allowlists and per-exec approvals go through the loopback proxy in
 //! `crate::network`, the one destination the rules then allow.
-use super::engine::Manifest;
+use crate::windows::engine::Manifest;
+use crate::capabilities::{Feature, PlatformCapabilities};
+use crate::coordinator::CommandExecutionMode;
 use crate::network::NetworkProxy;
+use crate::prepared_exec::{ExecGrants, PreparedExec};
 use crate::pathmap::PathMapper;
 use crate::policy::{NetworkMode, Policy};
 use crate::protocol::{ExecParams, ExecRequest, ExecResult, ExecutionProfile};
@@ -23,6 +26,35 @@ use wxc_common::sandbox_process::{SandboxBackend, StdioMode};
 
 #[link(name = "advapi32")]
 extern "system" {}
+
+/// The Windows sandbox backend: Microsoft MXC (PSEC) AppContainer isolation,
+/// alongside `linux_sandlock::SandlockBackend` and
+/// `macos_seatbelt::SeatbeltBackend`. It translates a
+/// [`crate::prepared_exec::PreparedExec`] into PSEC rules and runs the
+/// command in the caller's process.
+pub struct MxcBackend;
+
+impl MxcBackend {
+    /// Whether this host has usable MXC PSEC.
+    pub fn available() -> Result<()> {
+        available()
+    }
+
+    /// Run one sandboxed command in the session view.
+    pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<ExecResult> {
+        execute(manifest, params, state)
+    }
+
+    /// Run one command with no sandbox (trusted execution), in the view.
+    pub fn execute_trusted(manifest: &Manifest, params: ExecParams) -> Result<ExecResult> {
+        execute_trusted(manifest, params)
+    }
+
+    /// Reject at session start what every exec would reject.
+    pub fn check_network_policy(policy: &Policy) -> Result<()> {
+        check_network_policy(policy)
+    }
+}
 
 pub fn available() -> Result<()> {
     if !BaseContainerRunner::is_process_security_environment_usable() {
@@ -173,21 +205,20 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
     if params.argv.is_empty() {
         return Err(Error::InvalidPolicy("empty argv".into()));
     }
+    let caps = PlatformCapabilities::current(manifest.fs_mode, CommandExecutionMode::Sandboxed);
     if params.execution_profile != ExecutionProfile::WorkspaceWrite {
-        return Err(Error::Unsupported(
-            "Windows read-write execution profiles are reserved; use workspace-write".into(),
-        ));
+        caps.require(Feature::ReadWriteProfile)?;
     }
-    // Network: this command's grants, then the proxy where one is needed. The
-    // policy it leaves behind names only what PSEC rules can express.
-    let mut policy = manifest.policy.clone();
-    policy.apply_network_allow(&params.network_allow)?;
-    // Filesystem: this command's exact rx/rwx grants, resolved and checked
-    // against the deny patterns. `apply_fs_grants` appends what it adds, so the
-    // grants are the entries past the standing policy's own.
-    policy.apply_fs_grants(&params.fs_read_allow, &params.fs_write_allow)?;
-    let granted_read = policy.filesystem.read[manifest.policy.filesystem.read.len()..].to_vec();
-    let granted_write = policy.filesystem.write[manifest.policy.filesystem.write.len()..].to_vec();
+    // This command's network approvals and exact rx/rwx grants, planned the
+    // same way as on Linux and macOS. What is left here is the translation:
+    // the proxy where one is needed, then PSEC rules for what they express.
+    let prepared = PreparedExec::build(&manifest.policy, ExecGrants::of(&params))?;
+    let PreparedExec {
+        mut policy,
+        granted_read,
+        granted_write,
+        ..
+    } = prepared;
     // PSEC rules express a non-loopback IP literal exactly; hostnames need
     // the proxy, and so do loopback entries, since the loopback exemption is
     // not per port. The proxy keeps them port-exact.
@@ -340,6 +371,14 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
     env.insert("APPDATA".into(), unicode(&appdata)?);
     env.entry("NPM_CONFIG_CACHE".into())
         .or_insert(unicode(&npm_cache)?);
+    // PowerShell caches module analysis under the LocalApplicationData known
+    // folder, which an AppContainer resolves to an empty path: the cache then
+    // lands in the command's working directory, the project. Keep it in
+    // scratch like the other per-session caches.
+    let powershell = manifest.scratch.join("powershell");
+    std::fs::create_dir_all(&powershell)?;
+    env.entry("PSMODULEANALYSISCACHEPATH".into())
+        .or_insert(unicode(&powershell.join("ModuleAnalysisCache"))?);
     // Node.js module resolution calls `fs.realpathSync` (`lstat 'C:\'`) unless
     // symlinks are preserved; PSEC denies `lstat` on the drive root `C:\`.
     env.entry("NODE_PRESERVE_SYMLINKS".into())
@@ -403,9 +442,7 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
         .iter()
         .any(|p| p != Path::new("."))
     {
-        return Err(Error::Unsupported(
-            "Windows filesystem write grants currently support only the project view".into(),
-        ));
+        caps.require(Feature::StandingWriteGrants)?;
     }
     let mut writable_roots = vec![unicode(&view)?, unicode(&manifest.scratch)?];
     for path in &granted_write {
@@ -428,14 +465,7 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
             let Ok(relative) = entry.path().strip_prefix(manifest.live()) else {
                 return false;
             };
-            let normalized = relative.to_string_lossy().replace('\\', "/").to_lowercase();
-            !normalized.split('/').any(|part| part == ".deltabox")
-                && !manifest.policy.filesystem.deny.iter().any(|pattern| {
-                    crate::policy::deny_matches(
-                        &pattern.replace('\\', "/").to_lowercase(),
-                        &normalized,
-                    )
-                })
+            manifest.policy.view_path_denial(relative).is_none()
         });
     for entry in directories {
         let entry = entry.map_err(|e| Error::Backend(e.to_string()))?;
@@ -490,6 +520,8 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
     let mut process = BaseContainerRunner::new()
         .spawn(&request, &mut logger, StdioMode::Pipes)
         .map_err(|e| Error::Backend(format!("MXC launch failed: {}", e.error_message)))?;
+    // Report the pid as soon as the command exists, like Linux and macOS.
+    crate::stdio::started(process.id());
     drop(process.take_stdin());
     let stdout = process
         .take_stdout()
@@ -673,20 +705,6 @@ pub fn execute_trusted(manifest: &Manifest, params: ExecParams) -> Result<ExecRe
         ));
     }
     let mapper = PathMapper::new(&manifest.source, &manifest.view);
-    let cwd = mapper.map_path(params.cwd.as_deref().unwrap_or(&manifest.source));
-    let argv = params.argv.iter().map(|arg| mapper.map_arg(arg)).collect();
-    let env = params
-        .env
-        .map(|entries| {
-            entries
-                .into_iter()
-                .map(|(key, value)| mapper.map_env(&key, &value).map(|mapped| (key, mapped)))
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?;
-    crate::trusted::exec(ExecRequest {
-        argv,
-        cwd: Some(cwd),
-        env,
-    })
+    let cwd = params.cwd.unwrap_or_else(|| manifest.source.clone());
+    crate::trusted::exec(mapper.map_request(params.argv, Some(&cwd), params.env)?)
 }

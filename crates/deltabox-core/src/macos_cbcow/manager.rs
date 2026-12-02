@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use crate::journal::{Journal, JournalEntry, JournalKind};
 use crate::locks::Lock;
 use crate::pathmap::PathMapper;
+use crate::prepared_exec::{ExecGrants, PreparedExec};
 use crate::policy::Policy;
 use crate::protocol::{
     AbortParams, AbortResult, ActiveReview, CheckpointInfo, CheckpointParams, CommitParams,
@@ -115,11 +116,8 @@ impl Manager {
         durability: DurabilityMode,
         group_commit_ms: Option<u64>,
     ) -> Result<SessionInfo> {
-        if group_commit_ms.is_some() {
-            return Err(Error::InvalidDurability(
-                "group commit is unavailable for the macOS native provider".into(),
-            ));
-        }
+        crate::capabilities::PlatformCapabilities::current(mode, self.execution_mode)
+            .check_start(durability, group_commit_ms)?;
         let mode = match mode {
             FilesystemMode::CbcowThrough => Mode::Through,
             FilesystemMode::CbcowPrivate => Mode::Private,
@@ -482,29 +480,17 @@ impl Manager {
     }
 
     pub fn exec(&self, params: ExecParams) -> Result<ExecResult> {
+        let grants = ExecGrants::of(&params);
+        grants.check_execution(self.execution_mode)?;
+        let prepare = |policy: &crate::policy::Policy| PreparedExec::build(policy, grants);
         let ExecParams {
             session_id,
             argv,
             cwd,
             env,
             label,
-            execution_profile,
-            network_allow,
-            fs_read_allow,
-            fs_write_allow,
-        } = params;
-        if self.execution_mode == CommandExecutionMode::Trusted
-            && !(fs_read_allow.is_empty() && fs_write_allow.is_empty())
-        {
-            return Err(Error::Unsupported(
-                "filesystem grants require deltabox isolation".into(),
-            ));
-        }
-        if !network_allow.is_empty() && self.execution_mode == CommandExecutionMode::Trusted {
-            return Err(Error::Unsupported(
-                "network grants require deltabox isolation".into(),
-            ));
-        }
+            ..
+        } = params.clone();
         if let Some(fast) = self.fast_session(&session_id) {
             return self.exec_fast(fast, session_id, argv, cwd, env, label);
         }
@@ -530,39 +516,18 @@ impl Manager {
             CommandExecutionMode::Trusted => {
                 let live = state.live();
                 let mapper = PathMapper::new(&self.project, &live);
-                crate::trusted::exec(ExecRequest {
-                    argv: argv
-                        .into_iter()
-                        .map(|value| mapper.map_arg(&value))
-                        .collect(),
-                    cwd: Some(
-                        cwd.as_deref()
-                            .map(|path| mapper.map_path(path))
-                            .unwrap_or(live),
-                    ),
-                    env: env
-                        .map(|values| {
-                            values
-                                .into_iter()
-                                .map(|(key, value)| {
-                                    mapper.map_env(&key, &value).map(|value| (key, value))
-                                })
-                                .collect::<Result<Vec<_>>>()
-                        })
-                        .transpose()?,
-                })
+                let mut request = mapper.map_request(argv, cwd.as_deref(), env)?;
+                request.cwd.get_or_insert(live);
+                crate::trusted::exec(request)
             }
             CommandExecutionMode::Sandboxed => {
-                let mut policy = self.policy(&meta)?;
-                policy.apply_execution_profile(execution_profile);
-                policy.apply_network_allow(&network_allow)?;
-                policy.apply_fs_grants(&fs_read_allow, &fs_write_allow)?;
+                let prepared = prepare(&self.policy(&meta)?)?;
                 // Through mode tracks writes in the real project; only private
                 // workspaces must keep commands away from the backing tree.
                 if state.status().mode == Mode::Private {
-                    execution_profile
-                        .ensure_backing_project_is_deniable(&state.live(), &self.project)?;
+                    prepared.ensure_backing_project_is_deniable(&state.live(), &self.project)?;
                 }
+                let mut policy = prepared.policy;
                 let endpoint = command_endpoint(&record);
                 if !policy
                     .filesystem
@@ -1797,18 +1762,7 @@ fn relative_path(project: &Path, path: &Path) -> Result<PathBuf> {
     } else {
         path
     };
-    if relative.components().any(|component| {
-        matches!(
-            component,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        )
-    }) || relative
-        .components()
-        .next()
-        .is_some_and(|component| component.as_os_str() == ".deltabox")
-    {
-        return Err(Error::Backend("path is outside project".into()));
-    }
+    crate::policy::check_view_location(relative)?;
     Ok(relative.to_path_buf())
 }
 

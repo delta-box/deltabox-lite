@@ -824,3 +824,37 @@ fn strict_abort_restores_a_renamed_then_deleted_file_after_restart() {
     f.engine = Engine::open(&f.engine.state).unwrap();
     assert_eq!(f.engine.diff(None, None).unwrap().pending_changes, 0);
 }
+
+#[test]
+fn commit_prunes_read_only_preimages() {
+    let mut f = Fixture::new();
+    fs::write(f.source("obj"), b"old").unwrap();
+    f.write("obj", 0, b"new");
+    // Git marks its objects read-only, and a preimage keeps the attribute.
+    let mut preimages = 0;
+    for entry in fs::read_dir(f.engine.state.join("preimages")).unwrap() {
+        let path = entry.unwrap().path();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        preimages += 1;
+    }
+    assert!(preimages > 0);
+    f.engine.commit(None).unwrap();
+    assert_eq!(f.engine.preimage_bytes(), 0);
+}
+
+#[test]
+fn undoing_a_write_to_a_read_only_file_works_in_fast_mode() {
+    // Git creates its objects read-only and writes them through the handle
+    // that created them; diff and abort must still undo those writes.
+    let mut f = Fixture::new();
+    fs::write(f.source("obj"), b"old").unwrap();
+    f.write("obj", 0, b"new");
+    let mut permissions = fs::metadata(f.source("obj")).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(f.source("obj"), permissions).unwrap();
+    assert_eq!(f.engine.diff(None, None).unwrap().pending_changes, 1);
+    f.engine.abort(None).unwrap();
+    assert_eq!(fs::read(f.source("obj")).unwrap(), b"old");
+}

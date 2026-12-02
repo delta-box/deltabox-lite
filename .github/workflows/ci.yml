@@ -62,8 +62,9 @@ jobs:
       - name: Windows session tests
         if: runner.os == 'Windows'
         run: >
-          cargo test -p deltabox
+          cargo test -p deltabox --no-fail-fast
           --test windows_mxc
+          --test conformance
           --test copy_private_windows
           --test cbcow_windows
           --test network_approvals

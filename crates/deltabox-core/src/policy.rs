@@ -440,14 +440,130 @@ impl Policy {
         Ok(())
     }
 
-    /// True when `path` matches any deny pattern.
+    /// True when `path` matches any deny pattern, or lies under a path that
+    /// does: scans prune a denied directory as a whole, so every other check
+    /// must see the same set.
     ///
     /// This is a deliberately small matcher (exact, directory-prefix with
     /// trailing `/`, `*`/`?` wildcards, and component matching for patterns
-    /// without `/`). It is not gitignore semantics; we document that.
+    /// without `/`). It is not gitignore semantics; we document that. Paths
+    /// compare with `/` separators, and case-insensitively where the default
+    /// filesystem is (NTFS, APFS): `.ENV` names the same file as `.env` there.
     pub fn path_is_denied(&self, path: &Path) -> bool {
-        let s = path.to_string_lossy();
-        self.filesystem.deny.iter().any(|p| deny_matches(p, &s))
+        let path = normalize_for_match(&path.to_string_lossy());
+        let patterns: Vec<String> = self
+            .filesystem
+            .deny
+            .iter()
+            .map(|pattern| normalize_for_match(pattern))
+            .collect();
+        let mut end = path.len();
+        loop {
+            let prefix = &path[..end];
+            if !prefix.is_empty() && patterns.iter().any(|p| deny_matches(p, prefix)) {
+                return true;
+            }
+            match prefix.rfind('/') {
+                Some(index) => end = index,
+                None => return false,
+            }
+        }
+    }
+
+    /// Whether a session may read (or, with `write`, write) `relative`, a
+    /// path inside the session view. The one check every filesystem engine
+    /// uses: Linux FUSE, macOS APFS, Windows WinFsp and copy-private. An OS
+    /// backend must not add path denials of its own (such as `.git`).
+    ///
+    /// * `..`, absolute or drive-prefixed paths escape the view;
+    /// * the project's [`INTERNAL_DIR`] is reserved for deltabox;
+    /// * deny patterns hide a path for reading and writing alike.
+    pub fn check_view_path(&self, relative: &Path, write: bool) -> Result<()> {
+        // Deny rules and the reserved directory apply to reads and writes
+        // alike; `write` is part of the contract so engines need not decide.
+        let _ = write;
+        match self.view_path_denial(relative) {
+            None => Ok(()),
+            Some(ViewPathDenial::Escapes | ViewPathDenial::Reserved) => {
+                Err(Error::Backend("path is outside project".into()))
+            }
+            Some(ViewPathDenial::Denied) => Err(Error::Backend("path denied by policy".into())),
+        }
+    }
+
+    /// Why [`check_view_path`](Self::check_view_path) refuses `relative`, if
+    /// it does. Scans use this to skip what commands and diffs never see.
+    pub fn view_path_denial(&self, relative: &Path) -> Option<ViewPathDenial> {
+        view_location_denial(relative).or_else(|| {
+            self.path_is_denied(relative)
+                .then_some(ViewPathDenial::Denied)
+        })
+    }
+}
+
+/// The policy-independent half of [`Policy::check_view_path`]: refuse a path
+/// that escapes the view or names the reserved [`INTERNAL_DIR`]. For callers
+/// that map a request path before the session's policy is at hand; they
+/// still check deny rules with [`Policy::path_is_denied`].
+pub fn check_view_location(relative: &Path) -> Result<()> {
+    match view_location_denial(relative) {
+        None => Ok(()),
+        Some(_) => Err(Error::Backend("path is outside project".into())),
+    }
+}
+
+fn view_location_denial(relative: &Path) -> Option<ViewPathDenial> {
+    use std::path::Component;
+    let mut first = None;
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                first.get_or_insert(name.to_string_lossy().into_owned());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Some(ViewPathDenial::Escapes)
+            }
+        }
+    }
+    is_internal_name(&first?).then_some(ViewPathDenial::Reserved)
+}
+
+/// The project-root directory deltabox keeps its own state in. Never part of
+/// a session's view, its diffs or its commits. The Linux FUSE layer hides the
+/// same name (`deltafs_fuse::passthrough::INTERNAL_DIR`).
+pub const INTERNAL_DIR: &str = ".deltabox";
+
+/// Paths compare case-insensitively on the default filesystems of Windows
+/// (NTFS) and macOS (APFS), case-sensitively on Linux.
+pub const CASE_INSENSITIVE_PATHS: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Why a view path is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewPathDenial {
+    /// `..`, an absolute path or a drive prefix.
+    Escapes,
+    /// Under [`INTERNAL_DIR`].
+    Reserved,
+    /// Matches a deny pattern.
+    Denied,
+}
+
+/// Whether `name` is [`INTERNAL_DIR`], with this platform's case rules.
+pub fn is_internal_name(name: &str) -> bool {
+    if CASE_INSENSITIVE_PATHS {
+        name.eq_ignore_ascii_case(INTERNAL_DIR)
+    } else {
+        name == INTERNAL_DIR
+    }
+}
+
+fn normalize_for_match(path: &str) -> String {
+    let path = if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() };
+    if CASE_INSENSITIVE_PATHS {
+        path.to_lowercase()
+    } else {
+        path
     }
 }
 
@@ -480,7 +596,12 @@ fn check_grant_syntax(path: &Path) -> Result<()> {
     {
         return Err(bad("must not contain `..`"));
     }
-    if text.contains('*') || text.contains('?') {
+    // Only names can hold a wildcard: the `?` of a Windows verbatim prefix
+    // (`\\?\C:\...`, what `canonicalize` returns) is not one.
+    if path.components().any(|c| {
+        matches!(c, std::path::Component::Normal(name)
+            if name.to_string_lossy().contains(['*', '?']))
+    }) {
         return Err(bad("wildcards are not allowed; grant an exact path"));
     }
     Ok(())
@@ -860,5 +981,77 @@ allow = ["example.com:443"]
         )
         .unwrap();
         assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn view_paths_escaping_the_view_or_reserved_are_outside_the_project() {
+        let policy = Policy::default_agent();
+        for path in ["../x", "a/../../x", ".deltabox", ".deltabox/state.json", "./.deltabox/x"] {
+            assert_eq!(
+                policy.check_view_path(Path::new(path), false).unwrap_err().to_string(),
+                "backend error: path is outside project",
+                "{path}"
+            );
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            policy.view_path_denial(Path::new("/etc/passwd")),
+            Some(ViewPathDenial::Escapes)
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            policy.view_path_denial(Path::new(r"C:\x")),
+            Some(ViewPathDenial::Escapes)
+        );
+        // Only the project root's own directory is reserved.
+        assert!(policy.check_view_path(Path::new("pkg/.deltabox/x"), true).is_ok());
+        assert!(policy.check_view_path(Path::new("src/main.rs"), true).is_ok());
+        // Git metadata is ordinary project content: no backend may deny it.
+        assert!(policy.check_view_path(Path::new(".git/config"), true).is_ok());
+    }
+
+    #[test]
+    fn view_paths_matching_deny_rules_are_denied_with_everything_under_them() {
+        let mut policy = Policy::default_agent();
+        policy.filesystem.deny.push("config/secrets".into());
+        for path in [".env", "app/.env.local", "config/secrets", "config/secrets/token", ".ssh/id_rsa"] {
+            assert_eq!(
+                policy.view_path_denial(Path::new(path)),
+                Some(ViewPathDenial::Denied),
+                "{path}"
+            );
+            assert_eq!(
+                policy.check_view_path(Path::new(path), false).unwrap_err().to_string(),
+                "backend error: path denied by policy"
+            );
+        }
+        assert_eq!(policy.view_path_denial(Path::new("config/public")), None);
+    }
+
+    #[test]
+    fn view_path_case_follows_the_platform_filesystem() {
+        let policy = Policy::default_agent();
+        assert_eq!(
+            policy.view_path_denial(Path::new(".ENV")).is_some(),
+            CASE_INSENSITIVE_PATHS
+        );
+        assert_eq!(
+            policy.view_path_denial(Path::new(".DeltaBox/x")).is_some(),
+            CASE_INSENSITIVE_PATHS
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fs_grants_accept_canonical_windows_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // `canonicalize` returns `\\?\C:\...`; its `?` is not a wildcard.
+        let canonical = dir.path().canonicalize().unwrap();
+        assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
+        let mut policy = Policy::default_agent();
+        policy.apply_fs_grants(&[canonical], &[]).unwrap();
+        assert!(policy
+            .apply_fs_grants(&[dir.path().join("a?b")], &[])
+            .is_err());
     }
 }

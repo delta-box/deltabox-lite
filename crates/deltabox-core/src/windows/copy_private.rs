@@ -47,6 +47,7 @@
 //!   exclude each other.
 use super::engine::{now_ms, remove, wide, write_json, Manifest, Metadata, Savepoint};
 use super::helper::lock;
+use crate::backend::windows_mxc::MxcBackend;
 use super::private::{self, Baseline, Fingerprint};
 use crate::changeset::{describe_change, Change, ChangeKind, DEFAULT_TEXT_SIZE_LIMIT};
 use crate::error::{ConflictReport, PathConflict};
@@ -112,31 +113,10 @@ fn draft_error(path: &str) -> Error {
     ))
 }
 
-/// Deny patterns compare case-insensitively with `/` separators on Windows.
-/// A path under a denied directory is denied too: the scans prune whole
-/// subtrees, so every other check must see the same set.
+/// The shared deny matcher (`Policy::path_is_denied`): case-insensitive on
+/// Windows, and a path under a denied directory is denied too.
 fn denied(policy: &Policy, key: &str) -> bool {
-    let path = key.replace('\\', "/");
-    let patterns: Vec<String> = policy
-        .filesystem
-        .deny
-        .iter()
-        .map(|pattern| pattern.replace('\\', "/").to_lowercase())
-        .collect();
-    let mut end = path.len();
-    loop {
-        let prefix = &path[..end];
-        if patterns
-            .iter()
-            .any(|pattern| crate::policy::deny_matches(pattern, prefix))
-        {
-            return true;
-        }
-        match prefix.rfind('/') {
-            Some(index) => end = index,
-            None => return false,
-        }
-    }
+    policy.path_is_denied(Path::new(key))
 }
 
 /// The view that diffs, conflicts and publication compare.
@@ -905,7 +885,12 @@ impl Session {
         };
         let mut filesystem = FilesystemInfo::copy_private(FilesystemMode::CopyPrivate, None);
         filesystem.isolation_provider = Some("mxc-psec-filesystem".into());
-        filesystem.degraded_protections = Some(vec!["resource-limits".into()]);
+        let degraded = crate::capabilities::PlatformCapabilities::current(
+            FilesystemMode::CopyPrivate,
+            crate::coordinator::CommandExecutionMode::Sandboxed,
+        )
+        .degraded_protections();
+        filesystem.degraded_protections = (!degraded.is_empty()).then_some(degraded);
         Ok(SessionInfo {
             session_id: self.manifest.session_id.clone(),
             project: self.manifest.source.clone(),
@@ -928,7 +913,7 @@ impl Session {
         if params.argv.is_empty() {
             return Err(Error::InvalidPolicy("empty argv".into()));
         }
-        super::sandbox::available()?;
+        MxcBackend::available()?;
         let accepted = self.accepted_tree()?;
         let baseline = self.baseline()?.entries;
         self.hidden_roots_plain()?;
@@ -954,7 +939,7 @@ impl Session {
         })?;
         crash_point("copy_private_exec_marked");
         let outcome =
-            super::sandbox::execute(&self.manifest, params, &self.store).and_then(|result| {
+            MxcBackend::execute(&self.manifest, params, &self.store).and_then(|result| {
                 self.hidden_roots_plain()?;
                 validate(
                     &self.manifest.policy,
@@ -1049,12 +1034,15 @@ impl Session {
         }
         self.check_ancestors(&relative)?;
         let target = self.live().join(&relative);
+        // A missing file is an error, as in every other mode: an empty read
+        // would be indistinguishable from an empty file.
         let m = match fs::symlink_metadata(&target) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(FsReadResult {
-                    content_base64: String::new(),
-                    size: 0,
-                });
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("fs.read: {} does not exist", slash(&relative)),
+                )
+                .into());
             }
             other => other?,
         };
@@ -1779,7 +1767,7 @@ pub(crate) fn initialize(store: &Path, manifest: &Manifest) -> Result<()> {
             .collect();
         // Denied files and DeltaBox metadata never leave the project.
         copy_filtered(source, &accepted_dir, Path::new(""), &|key| {
-            key.split('\\').any(|part| part == ".deltabox") || denied(policy, key)
+            policy.view_path_denial(Path::new(key)).is_some()
         })?;
         copy_filtered(&accepted_dir, live_dir, Path::new(""), &|_| false)?;
         let accepted = scan(&accepted_dir, &tracked(policy))?;

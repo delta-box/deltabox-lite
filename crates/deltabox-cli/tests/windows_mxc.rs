@@ -11,6 +11,9 @@
 //! `network_approvals.rs`; lifecycle behavior (commit, abort, checkpoints,
 //! recovery) is in `copy_private_windows.rs` and `cbcow_windows.rs`.
 //!
+//! Cancellation, live `spawn()` streaming, background cleanup and git/Node
+//! workflows are part of the cross-platform contract in `conformance.rs`.
+//!
 //! Ignored by default: hosted Windows CI lacks usable PSEC. On a supported host:
 //! `cargo test -p deltabox --test windows_mxc -- --ignored --test-threads=1`.
 use base64::Engine as _;
@@ -200,123 +203,6 @@ fn copy_private_commands_run_in_the_private_copy_and_policy_violations_roll_back
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["exit_code"], 3);
     assert_eq!(s.pending(), 3);
-}
-
-/// Cancelling an in-flight exec ends the whole sandboxed command tree and
-/// leaves the session usable across all three Windows modes: in-process
-/// (`copy-private`) and helper-backed (`cbcow-through`, `cbcow-private`).
-#[test]
-#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
-fn cancelling_an_exec_kills_the_sandboxed_command_tree() {
-    use deltabox_core::coordinator::{CoordinatorOptions, SessionCoordinator};
-    use deltabox_core::protocol::ExecParams;
-
-    let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-
-    for mode in ["copy-private", "cbcow-through", "cbcow-private"] {
-        let s = Session::start(mode, &[("a.txt", "v1")]);
-        let coordinator = SessionCoordinator::new_with_options(
-            &s.project,
-            CoordinatorOptions {
-                state_dir: Some(s.root.path().join("state")),
-                runtime_dir: Some(s.root.path().join("runtime")),
-                ..CoordinatorOptions::default()
-            },
-        )
-        .unwrap();
-
-        let (_scope, handle) = deltabox_core::cancel::scope();
-        let canceller = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(3));
-            handle.cancel();
-        });
-        let started = Instant::now();
-        let result = coordinator.exec(ExecParams {
-            session_id: s.id.clone(),
-            argv: vec![
-                ps.to_str().unwrap().into(),
-                "-NoLogo".into(),
-                "-NoProfile".into(),
-                "-NonInteractive".into(),
-                "-Command".into(),
-                "Start-Sleep -Seconds 20; Write-Output 'UNEXPECTED_FULL_SLEEP'".into(),
-            ],
-            cwd: None,
-            env: None,
-            label: None,
-            execution_profile: Default::default(),
-            network_allow: Vec::new(),
-            fs_read_allow: Vec::new(),
-            fs_write_allow: Vec::new(),
-        });
-        let exec_elapsed = started.elapsed();
-        canceller.join().unwrap();
-        assert!(
-            exec_elapsed >= Duration::from_secs(2),
-            "{mode}: command exited before cancel fired (took {exec_elapsed:?}, result {result:?})"
-        );
-        assert!(
-            exec_elapsed < Duration::from_secs(15),
-            "{mode}: cancel did not end the command tree (took {exec_elapsed:?}, result {result:?})"
-        );
-        // A killed command never reports success.
-        if let Ok(result) = &result {
-            assert_ne!(result.exit_code, Some(0), "{mode}: {result:?}");
-            assert!(
-                !result.stdout.contains("UNEXPECTED_FULL_SLEEP"),
-                "{mode}: {result:?}"
-            );
-        }
-
-        // The session still runs commands after a cancel.
-        let out = s.cmd("echo alive");
-        assert!(out.status.success(), "{mode}: {}", String::from_utf8_lossy(&out.stderr));
-        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(value["exit_code"], 0, "{mode}: {value}");
-        assert!(value["stdout"].as_str().unwrap().contains("alive"), "{mode}: {value}");
-    }
-}
-
-/// Git read AND write operations (`status`, `add`, `commit`, `checkout -b`)
-/// succeed inside the sandbox in all three Windows modes, aligned with Linux
-/// and macOS.
-#[test]
-#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
-fn git_write_operations_work_in_all_windows_modes() {
-    for mode in ["cbcow-through", "cbcow-private", "copy-private"] {
-        let root = tempfile::tempdir().unwrap();
-        let project = root.path().join("git-proj");
-        fs::create_dir(&project).unwrap();
-        fs::write(project.join("a.txt"), "v1\n").unwrap();
-        for args in [
-            vec!["init"],
-            vec!["config", "user.name", "Test User"],
-            vec!["config", "user.email", "test@example.com"],
-            vec!["add", "."],
-            vec!["commit", "-m", "initial"],
-        ] {
-            let out = Command::new("git").current_dir(&project).args(&args).output().unwrap();
-            assert!(out.status.success(), "{mode}: host git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        }
-        let mut s = Session { root, project, id: String::new() };
-        let info = s.json(&["session", "start", s.project.to_str().unwrap(), "--fs-mode", mode, "--require-fs-mode", "--json"]);
-        s.id = info["session_id"].as_str().unwrap().into();
-
-        let status = s.action(&["exec"], &["--", "git", "status"]);
-        assert_eq!(status["exit_code"], 0, "{mode}: git status: {status}");
-
-        s.powershell("Set-Content -LiteralPath 'b.txt' -Value 'v2'");
-
-        let add = s.action(&["exec"], &["--", "git", "add", "b.txt"]);
-        assert_eq!(add["exit_code"], 0, "{mode}: git add: {add}");
-
-        let commit = s.action(&["exec"], &["--", "git", "commit", "-m", "sandbox-commit"]);
-        assert_eq!(commit["exit_code"], 0, "{mode}: git commit: {commit}");
-
-        let branch = s.action(&["exec"], &["--", "git", "checkout", "-b", "sandbox-branch"]);
-        assert_eq!(branch["exit_code"], 0, "{mode}: git checkout -b: {branch}");
-    }
 }
 
 /// `npm --version` and `npm install` work inside the sandbox across all three

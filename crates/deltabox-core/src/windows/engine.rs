@@ -341,6 +341,17 @@ pub(super) fn copy_tree_durable(source: &Path, target: &Path, durable: bool) -> 
         }
     } else {
         durability::create_directories(target.parent().unwrap(), durable)?;
+        // Windows refuses to overwrite a read-only file (git marks its objects
+        // read-only); the copy brings the source's attributes back below.
+        if let Ok(existing) = fs::symlink_metadata(target) {
+            if existing.file_attributes() & 1 != 0
+                && unsafe {
+                    SetFileAttributesW(wide(target).as_ptr(), existing.file_attributes() & !1)
+                } == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
         fs::copy(source, target)?;
     }
     Metadata::read(source)?.restore_durable(target, durable)?;
@@ -586,20 +597,12 @@ impl Engine {
         Ok(target)
     }
 
-    fn check_policy_name(&self, relative: &str, _write: bool) -> Result<()> {
-        let normalized = relative.replace('\\', "/").to_lowercase();
-        if self
-            .manifest
+    /// The shared view-path check (`Policy::check_view_path`), as on Linux
+    /// and macOS: no Windows-only denials.
+    fn check_policy_name(&self, relative: &str, write: bool) -> Result<()> {
+        self.manifest
             .policy
-            .filesystem
-            .deny
-            .iter()
-            .any(|p| crate::policy::deny_matches(&p.replace('\\', "/").to_lowercase(), &normalized))
-            || normalized.split('/').any(|c| c == ".deltabox")
-        {
-            return Err(Error::Backend("path denied by filesystem policy".into()));
-        }
-        Ok(())
+            .check_view_path(Path::new(relative), write)
     }
 
     fn snapshot(&self, path: &Path, id: u64, suffix: &str) -> Result<(Snapshot, u64)> {
@@ -974,8 +977,11 @@ impl Engine {
             } => {
                 let target = root.join(path);
                 // Undo owns this temporary attribute change, including a failed
-                // write whose original file was already READONLY.
-                if self.manifest.durable() {
+                // write whose original file was already READONLY, and a file
+                // created READONLY and written through its creating handle
+                // (how git writes its objects). `metadata.restore` below puts
+                // the original attributes back, in every durability mode.
+                {
                     let attributes = fs::metadata(&target)?.file_attributes();
                     if attributes & 1 != 0
                         && unsafe {
@@ -1294,7 +1300,9 @@ impl Engine {
         for entry in fs::read_dir(self.state.join("preimages"))? {
             let entry = entry?;
             if !retained.contains(entry.file_name().to_string_lossy().as_ref()) {
-                fs::remove_file(entry.path())?;
+                // A preimage keeps its file's attributes; git marks its
+                // objects read-only, which `fs::remove_file` refuses.
+                remove(&entry.path())?;
             }
         }
         Ok(())

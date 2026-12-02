@@ -9,6 +9,64 @@ Unreleased section below into the new version's section.
 
 ## [Unreleased]
 
+### Added
+
+- `deltabox_core::capabilities::PlatformCapabilities`: one table of what each
+  `(os, fs_mode, execution_mode)` genuinely cannot do, used by preflight
+  checks, `degraded_protections` and the conformance tests.
+- A cross-platform conformance suite (`tests/conformance.rs`) that runs the
+  same scenarios in every filesystem mode on Linux, macOS and Windows: file
+  transactions, real-sleep cancellation, live streaming and `pid`, background
+  cleanup, per-exec read grants, and git/Node workflows.
+
+### Fixed
+
+- Windows: committing, diffing or aborting a `cbcow-through` session after
+  git ran in it failed with "Access is denied". Git creates its objects
+  read-only and writes them through the creating handle; undoing those writes
+  cleared the read-only attribute only in strict durability mode.
+- Windows: PowerShell commands no longer write a
+  `Microsoft\Windows\PowerShell\ModuleAnalysisCache` into the project; the
+  cache lives in the session's scratch directory.
+- Windows: a filesystem grant given as a canonical `\\?\C:\...` path is no
+  longer rejected as a wildcard.
+
+- Windows `cbcow-through` and `cbcow-private` commands now run in the caller
+  process, like on Linux and macOS: `spawn()` streams their stdout/stderr live,
+  reports a real `pid`, and a cancel ends the command in-process. The WinFsp
+  helper only serves the view and the transaction boundaries around a command.
+- Windows `spawn()` reports the sandboxed command's `pid` in every mode,
+  `copy-private` included.
+- `fs.read` of a missing file in a `copy-private` session (Linux, macOS and
+  Windows) now fails with "not found", like the CB-CoW modes, instead of
+  returning empty content.
+- Every filesystem engine (Linux FUSE, macOS APFS, Windows WinFsp and
+  copy-private) checks view paths with one `Policy::check_view_path`: paths
+  escaping the view and the project's `.deltabox` are refused the same way,
+  deny rules match case-insensitively on macOS as on Windows, and a path
+  under a denied directory is denied on every platform (a `dir/name` pattern
+  used to miss its children on Linux and macOS). Windows no longer reserves a
+  nested `.deltabox` directory, matching Linux and macOS.
+- Platform limitations are checked from `PlatformCapabilities` before any
+  backend starts a session, with one message shape, for example "Windows
+  cbcow-through sessions do not support strict durability". A macOS
+  `group_commit_ms` request now fails as `unsupported` like on Windows,
+  instead of `invalid durability`. Windows `degraded_protections` comes from
+  the same table.
+- `deltabox_core::prepared_exec::PreparedExec` plans every command the same
+  way on every platform (trusted-mode grant refusal, execution profile,
+  network approvals, filesystem grants, backing-project deniability);
+  `PathMapper::map_request` maps argv, cwd and environment into the view.
+  The Linux, macOS, copy-private and Windows managers use them instead of
+  their own copies.
+- Platform modules follow one naming scheme: the Windows sandbox is
+  `backend::windows_mxc::MxcBackend` (next to `backend::linux_sandlock` and
+  `backend::macos_seatbelt`), and the Linux CB-CoW manager is `linux_cbcow`
+  (next to `macos_cbcow` and `windows_cbcow`). The old paths
+  `deltabox_core::cbcow` and `deltabox_core::windows::sandbox` remain as
+  hidden aliases. Wire values (`isolation_provider`, `state_provider`) are
+  unchanged.
+
 ## [0.5.0] - 2026-11-21
 
 ### Added
