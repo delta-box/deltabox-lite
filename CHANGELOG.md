@@ -21,9 +21,10 @@ Unreleased section below into the new version's section.
 
 ### Fixed
 
-- Windows: committing a `cbcow-through` session after git ran in it failed
-  with "Access is denied": undo images of git's read-only object files could
-  not be pruned.
+- Windows: committing, diffing or aborting a `cbcow-through` session after
+  git ran in it failed with "Access is denied". Git creates its objects
+  read-only and writes them through the creating handle; undoing those writes
+  cleared the read-only attribute only in strict durability mode.
 - Windows: PowerShell commands no longer write a
   `Microsoft\Windows\PowerShell\ModuleAnalysisCache` into the project; the
   cache lives in the session's scratch directory.

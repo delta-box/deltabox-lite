@@ -977,8 +977,11 @@ impl Engine {
             } => {
                 let target = root.join(path);
                 // Undo owns this temporary attribute change, including a failed
-                // write whose original file was already READONLY.
-                if self.manifest.durable() {
+                // write whose original file was already READONLY, and a file
+                // created READONLY and written through its creating handle
+                // (how git writes its objects). `metadata.restore` below puts
+                // the original attributes back, in every durability mode.
+                {
                     let attributes = fs::metadata(&target)?.file_attributes();
                     if attributes & 1 != 0
                         && unsafe {
