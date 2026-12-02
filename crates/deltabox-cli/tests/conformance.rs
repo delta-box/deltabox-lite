@@ -515,8 +515,13 @@ fn per_exec_read_grants_last_one_command() {
         let s = Session::start(mode, &[]);
         // Outside every default read root: sandboxed Linux commands can
         // read the system temp directory, so the grant target lives under
-        // the build's target directory instead.
-        let outside_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        // the build's target directory instead. On Windows `%TEMP%` is denied
+        // unless granted and lives on the OS volume rather than `D:`.
+        let outside_root = if cfg!(windows) && !std::env::temp_dir().to_string_lossy().contains(' ') {
+            tempfile::tempdir().unwrap()
+        } else {
+            tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+        };
         let outside = outside_root.path().join("outside");
         fs::create_dir(&outside).unwrap();
         let secret = outside.join("granted.txt");
