@@ -1286,7 +1286,9 @@ impl Engine {
         for entry in fs::read_dir(self.state.join("preimages"))? {
             let entry = entry?;
             if !retained.contains(entry.file_name().to_string_lossy().as_ref()) {
-                fs::remove_file(entry.path())?;
+                // A preimage keeps its file's attributes; git marks its
+                // objects read-only, which `fs::remove_file` refuses.
+                remove(&entry.path())?;
             }
         }
         Ok(())

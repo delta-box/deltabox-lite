@@ -65,9 +65,12 @@ trait TestHarness {
     fn sleep(&self, seconds: u32) -> String;
     /// Start a background process that would outlive the command by
     /// `seconds`, print its pid, and exit at once.
-    fn background(&self, seconds: u32) -> String;
-    /// Whether host process `pid` is still running.
-    fn alive(&self, pid: u32) -> bool;
+    /// argv that starts a background process that would outlive the command
+    /// by `seconds`, and exits at once.
+    fn background(&self, seconds: u32) -> Vec<String>;
+    /// Whether the background process that `background(seconds)` started,
+    /// and whose command printed `stdout`, is still running on the host.
+    fn background_running(&self, seconds: u32, stdout: &str) -> bool;
     /// Host `git`/`node` to run inside the sandbox, if installed.
     fn tool(&self, name: &str) -> Option<PathBuf>;
     /// Directories a sandboxed `tool` additionally needs to read, granted per
@@ -103,10 +106,11 @@ impl TestHarness for Harness {
     fn sleep(&self, seconds: u32) -> String {
         format!("sleep {seconds}; echo UNEXPECTED_FULL_SLEEP")
     }
-    fn background(&self, seconds: u32) -> String {
-        format!("sleep {seconds} & echo $!")
+    fn background(&self, seconds: u32) -> Vec<String> {
+        self.shell(&format!("sleep {seconds} & echo $!"))
     }
-    fn alive(&self, pid: u32) -> bool {
+    fn background_running(&self, _seconds: u32, stdout: &str) -> bool {
+        let pid: u32 = stdout.trim().parse().unwrap_or_else(|_| panic!("no pid in {stdout:?}"));
         // Neither Linux nor macOS sandboxes use a PID namespace.
         Command::new("kill")
             .args(["-0", &pid.to_string()])
@@ -182,20 +186,29 @@ impl TestHarness for Harness {
     fn sleep(&self, seconds: u32) -> String {
         format!("Start-Sleep -Seconds {seconds}; Write-Output 'UNEXPECTED_FULL_SLEEP'")
     }
-    fn background(&self, seconds: u32) -> String {
-        format!(
-            "$p = Start-Process -PassThru -WindowStyle Hidden -FilePath '{}' \
-             -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds {seconds}'; \
-             Write-Output $p.Id",
-            Self::powershell()
-        )
+    fn background(&self, seconds: u32) -> Vec<String> {
+        // `start /b` leaves the child in the background with the command's
+        // stderr inherited: the case that could hold a command open.
+        let cmd = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
+        vec![
+            cmd,
+            "/d".into(),
+            "/c".into(),
+            format!("start /b ping -n {seconds} 127.0.0.1 >nul & echo started"),
+        ]
     }
-    fn alive(&self, pid: u32) -> bool {
-        let out = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+    fn background_running(&self, seconds: u32, _stdout: &str) -> bool {
+        // MXC gives the command no pid of its children; find the ping by its
+        // command line instead.
+        let query = format!(
+            "@(Get-CimInstance Win32_Process -Filter \"Name='PING.EXE'\" | \
+             Where-Object {{ $_.CommandLine -like '*-n {seconds} 127.0.0.1*' }}).Count"
+        );
+        let out = Command::new(Self::powershell())
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &query])
             .output()
             .unwrap();
-        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+        String::from_utf8_lossy(&out.stdout).trim() != "0"
     }
     fn tool(&self, name: &str) -> Option<PathBuf> {
         let out = Command::new("where.exe").arg(name).output().ok()?;
@@ -460,7 +473,9 @@ fn streaming_output_and_pid() {
         );
         assert_ne!(pid_then, 0, "{mode:?}: pid was not reported while the command ran");
         assert_eq!(rest.iter().map(|l| l.trim()).collect::<Vec<_>>(), ["last"], "{mode:?}");
-        assert_eq!(err.trim(), "err", "{mode:?}");
+        // The command's own stderr line arrives last. A shell may warn before
+        // it (PowerShell under MXC cannot initialize its default drives).
+        assert_eq!(err.lines().last().map(str::trim), Some("err"), "{mode:?}: {err:?}");
         assert_eq!(result.exit_code, Some(0), "{mode:?}: {result:?}");
         assert!(result.stdout.is_empty() && result.stderr.is_empty(), "{mode:?}: {result:?}");
     });
@@ -474,12 +489,12 @@ fn background_descendants_are_cleaned_up() {
     each_mode(|h, mode, caps| {
         let s = Session::start(mode, &[]);
         let started = Instant::now();
-        let result = s.ok(h, &h.background(60));
+        let result = s.exec(h.background(60));
+        assert_eq!(result.exit_code, Some(0), "{mode:?}: {result:?}");
         assert!(started.elapsed() < Duration::from_secs(20), "{mode:?}: a background process held the command open");
-        let pid: u32 = result.stdout.trim().parse().unwrap_or_else(|_| panic!("{mode:?}: {result:?}"));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while h.alive(pid) {
-            assert!(Instant::now() < deadline, "{mode:?}: background process {pid} outlived its command");
+        while h.background_running(60, &result.stdout) {
+            assert!(Instant::now() < deadline, "{mode:?}: the background process outlived its command: {result:?}");
             std::thread::sleep(Duration::from_millis(50));
         }
         if caps.supports(Feature::BackgroundCount) {

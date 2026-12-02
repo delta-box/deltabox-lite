@@ -371,6 +371,14 @@ pub fn execute(manifest: &Manifest, params: ExecParams, state: &Path) -> Result<
     env.insert("APPDATA".into(), unicode(&appdata)?);
     env.entry("NPM_CONFIG_CACHE".into())
         .or_insert(unicode(&npm_cache)?);
+    // PowerShell caches module analysis under the LocalApplicationData known
+    // folder, which an AppContainer resolves to an empty path: the cache then
+    // lands in the command's working directory, the project. Keep it in
+    // scratch like the other per-session caches.
+    let powershell = manifest.scratch.join("powershell");
+    std::fs::create_dir_all(&powershell)?;
+    env.entry("PSMODULEANALYSISCACHEPATH".into())
+        .or_insert(unicode(&powershell.join("ModuleAnalysisCache"))?);
     // Node.js module resolution calls `fs.realpathSync` (`lstat 'C:\'`) unless
     // symlinks are preserved; PSEC denies `lstat` on the drive root `C:\`.
     env.entry("NODE_PRESERVE_SYMLINKS".into())

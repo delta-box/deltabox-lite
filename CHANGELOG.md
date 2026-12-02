@@ -21,6 +21,15 @@ Unreleased section below into the new version's section.
 
 ### Fixed
 
+- Windows: committing a `cbcow-through` session after git ran in it failed
+  with "Access is denied": undo images of git's read-only object files could
+  not be pruned.
+- Windows: PowerShell commands no longer write a
+  `Microsoft\Windows\PowerShell\ModuleAnalysisCache` into the project; the
+  cache lives in the session's scratch directory.
+- Windows: a filesystem grant given as a canonical `\\?\C:\...` path is no
+  longer rejected as a wildcard.
+
 - Windows `cbcow-through` and `cbcow-private` commands now run in the caller
   process, like on Linux and macOS: `spawn()` streams their stdout/stderr live,
   reports a real `pid`, and a cancel ends the command in-process. The WinFsp

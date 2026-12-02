@@ -596,7 +596,12 @@ fn check_grant_syntax(path: &Path) -> Result<()> {
     {
         return Err(bad("must not contain `..`"));
     }
-    if text.contains('*') || text.contains('?') {
+    // Only names can hold a wildcard: the `?` of a Windows verbatim prefix
+    // (`\\?\C:\...`, what `canonicalize` returns) is not one.
+    if path.components().any(|c| {
+        matches!(c, std::path::Component::Normal(name)
+            if name.to_string_lossy().contains(['*', '?']))
+    }) {
         return Err(bad("wildcards are not allowed; grant an exact path"));
     }
     Ok(())
@@ -1034,5 +1039,19 @@ allow = ["example.com:443"]
             policy.view_path_denial(Path::new(".DeltaBox/x")).is_some(),
             CASE_INSENSITIVE_PATHS
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fs_grants_accept_canonical_windows_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // `canonicalize` returns `\\?\C:\...`; its `?` is not a wildcard.
+        let canonical = dir.path().canonicalize().unwrap();
+        assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
+        let mut policy = Policy::default_agent();
+        policy.apply_fs_grants(&[canonical], &[]).unwrap();
+        assert!(policy
+            .apply_fs_grants(&[dir.path().join("a?b")], &[])
+            .is_err());
     }
 }
