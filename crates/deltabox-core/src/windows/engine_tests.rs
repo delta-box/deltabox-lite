@@ -981,6 +981,26 @@ fn diff_of_a_deleted_file_leaves_its_directory_out() {
 }
 
 #[test]
+fn diff_names_a_created_file_by_the_directories_it_is_in() {
+    use crate::changeset::ChangeKind::{Added, Deleted};
+    // The caller chooses the new name; the directories above it have theirs.
+    let mut f = Fixture::new();
+    fs::create_dir_all(f.source("Src\\Lib")).unwrap();
+    fs::write(f.source("Src\\Lib\\util.JS"), b"util").unwrap();
+    f.create("SRC\\LIB\\New.txt", b"new");
+    f.delete("SRC\\LIB\\UTIL.JS");
+    let mut changes = f.changes();
+    changes.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        changes,
+        [("Src/Lib/New.txt", Added), ("Src/Lib/util.JS", Deleted)]
+            .map(|(path, kind)| (path.to_owned(), kind))
+    );
+    f.engine.abort(None).unwrap();
+    assert_eq!(f.names("Src\\Lib"), ["util.JS"]);
+}
+
+#[test]
 fn abort_leaves_out_what_the_host_removed() {
     // A through session shares its tree with the host. What the host deleted
     // or moved away cannot be restored from range or metadata records; the

@@ -731,9 +731,11 @@ impl Engine {
             return Err(Error::Backend("cannot mutate the view root".into()));
         }
         // A delete or a rename names its object the way the caller, or WinFsp,
-        // spelled it; the undo record must hold the name the object has.
+        // spelled it; the undo record must hold the name the object has. A
+        // create is spelled by its caller too: the new name is the caller's
+        // to choose, the directories above it have their own.
         let spelled;
-        let relative = if op == DELETE || op == RENAME {
+        let relative = if op == CREATE || op == DELETE || op == RENAME {
             spelled = self.spelled(relative)?;
             spelled.as_str()
         } else {

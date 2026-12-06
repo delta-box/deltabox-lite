@@ -287,6 +287,12 @@ fn abort_restores_deleted_and_renamed_files_under_their_own_names() {
         false,
         &[("ReadMe.md", "readme"), ("keep.txt", "keep"), ("Src/Main.js", "main"), ("Src/Lib/util.JS", "util")],
     );
+    s.cmd(&info, "echo new> SRC\\LIB\\New.txt && del SRC\\LIB\\UTIL.JS");
+    let diff = s.action(&["diff"], &["--json"]);
+    let mut changed: Vec<_> = diff["changes"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
+    changed.sort();
+    assert_eq!(changed, ["Src/Lib/New.txt", "Src/Lib/util.JS"]);
+    s.abort(None);
     s.cmd(&info, "del ReadMe.md && ren keep.txt kept.txt && rmdir /s /q Src");
     let diff = s.action(&["diff"], &["--json"]);
     let mut changed: Vec<_> = diff["changes"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
