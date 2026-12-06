@@ -21,6 +21,20 @@ Unreleased section below into the new version's section.
 
 ### Fixed
 
+- Windows: aborting a `cbcow-through` session failed with "os error 2" once
+  one file had been replaced by a rename twice, which is how editors save and
+  how git writes its index; the session could then be neither used nor
+  stopped (#87).
+- Windows: aborting, committing or stopping a `cbcow-through` session no
+  longer fails for good after the host deleted or moved away a file the
+  session had changed. That file is left out; everything else is restored.
+- Windows: abort restored a deleted or renamed file under the upper-case
+  name WinFsp reports, `diff` showed such names, and `diff` listed the
+  directory of a deleted file as changed (#88).
+- Windows: an empty directory of the session view could not be listed (`dir`
+  answered "File Not Found", Node `ENOENT`, git "could not open directory").
+  Directories of the view now list `.` and `..`, like those of a disk volume
+  (#89).
 - Windows: committing, diffing or aborting a `cbcow-through` session after
   git ran in it failed with "Access is denied". Git creates its objects
   read-only and writes them through the creating handle; undoing those writes
