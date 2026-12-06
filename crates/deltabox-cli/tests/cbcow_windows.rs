@@ -328,6 +328,37 @@ fn an_empty_directory_lists_as_empty() {
 
 #[test]
 #[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
+fn a_large_directory_lists_every_name_once() {
+    // More entries than one answer of the bridge holds, and names that sort
+    // before ".": a listing continues after the last name it returned.
+    let special = [
+        "!bang", "#hash", "$dollar", "%pct", "&amp", "'quote", "(paren)", "+plus", ",comma", "-dash", ".hidden", "..double", "...triple",
+        "@at", "[br]", "^caret", "_under", "`tick", "{brace}", "~tilde", "UPPER.TXT", "lower.txt", "MiXeD.Txt",
+    ];
+    for mode in ["cbcow-through", "cbcow-private"] {
+        let root = Rc::new(tempfile::tempdir().unwrap());
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join("big/sub.d")).unwrap();
+        fs::create_dir(project.join("big/.dotdir")).unwrap();
+        for name in special {
+            fs::write(project.join("big").join(name), "x").unwrap();
+        }
+        for i in 0..1500 {
+            fs::write(project.join(format!("big/f{i:05}.txt")), "").unwrap();
+        }
+        for i in 0..20 {
+            fs::write(project.join(format!("big/{}-{i}.txt", "W".repeat(150))), "").unwrap();
+        }
+        let (s, info) = Session::start_in(root, project, mode, false);
+        let listing = s.cmd(&info, "dir /a /b big");
+        let mut seen: Vec<_> = listing["stdout"].as_str().unwrap().lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
+        seen.sort();
+        assert_eq!(seen, s.host_names("big"), "{mode}");
+    }
+}
+
+#[test]
+#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
 fn abort_leaves_out_a_file_the_host_removed() {
     // Host writes during a through session are unsupported, but they must not
     // leave a session that can be neither aborted nor stopped.
