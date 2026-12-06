@@ -128,8 +128,28 @@ impl Session {
         value
     }
 
+    /// Run one `cmd.exe` line in the view of the session `info` reports; it
+    /// must exit 0. `cmd.exe` cannot start in a UNC directory, hence the `cd`.
+    fn cmd(&self, info: &Value, line: &str) -> Value {
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+        let line = format!("cd /d {} && {line}", info["mountpoint"].as_str().unwrap());
+        let value = self.action(&["exec"], &["--", shell.to_str().unwrap(), "/d", "/c", &line]);
+        assert_eq!(value["exit_code"], 0, "{line}: {value}");
+        value
+    }
+
     fn host(&self, name: &str) -> Vec<u8> {
         fs::read(self.project.join(name)).unwrap()
+    }
+
+    /// The names in a directory of the project, as the disk spells them.
+    fn host_names(&self, directory: &str) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(self.project.join(directory))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
     }
 }
 
@@ -237,6 +257,26 @@ fn abort_restores_a_checkpointed_file_after_truncate_and_append() {
     s.powershell("$f=[IO.File]::OpenWrite('a.txt'); try {$f.SetLength(2)} finally {$f.Dispose()}; Add-Content -LiteralPath 'a.txt' -Value 'append'");
     s.abort(Some(&checkpoint));
     assert_eq!(s.host("a.txt"), b"checkpoint");
+}
+
+#[test]
+#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
+fn abort_restores_a_file_replaced_by_rename_twice() {
+    // An editor's save, or git writing its index: a temporary file renamed
+    // over the target, more than once in a session.
+    let (s, info) = Session::start("cbcow-through", false, &[("a.txt", "v1")]);
+    for version in ["v2", "v3"] {
+        s.cmd(&info, &format!("echo {version}> t.tmp && move /y t.tmp a.txt"));
+    }
+    assert!(s.host("a.txt").starts_with(b"v3"));
+    s.abort(None);
+    assert_eq!(s.host("a.txt"), b"v1");
+    assert_eq!(s.host_names(""), ["a.txt"]);
+    assert_eq!(s.pending(), 0);
+    // The session is still usable.
+    s.write("a.txt", "again");
+    s.abort(None);
+    assert_eq!(s.host("a.txt"), b"v1");
 }
 
 #[test]

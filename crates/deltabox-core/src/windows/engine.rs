@@ -1024,12 +1024,14 @@ impl Engine {
                 let (old, new) = (root.join(old), root.join(new));
                 // Scratch objects have new file IDs; live recovery uses stable IDs for idempotence.
                 let live = root == self.manifest.live();
-                // Undoing a later delete reconstructs the renamed object with a
-                // new NTFS ID. Private LIVE has no external writers: absence of
-                // old still proves that this move-back has not happened yet.
-                let private = self.manifest.fs_mode == FilesystemMode::CbcowPrivate;
-                let move_back = new.exists()
-                    && (!live || identity(&new)? == *expected || (private && !old.exists()));
+                // Undoing a later delete or a later replacing rename
+                // reconstructs the renamed object with a new NTFS ID, so a
+                // different ID at `new` does not mean that this move-back has
+                // happened. Every later record is undone before this one, which
+                // leaves `old` absent until the move-back: its absence is the
+                // proof, in every mode.
+                let move_back =
+                    new.exists() && (!live || identity(&new)? == *expected || !old.exists());
                 if move_back {
                     let handle = if self.manifest.durable() {
                         // Recovery owns this metadata change; source_metadata in
@@ -1064,11 +1066,11 @@ impl Engine {
                     if let Some(handle) = handle {
                         durability::flush(&handle)?;
                     }
-                } else if live && identity(&old)? != *expected && !private {
-                    return Err(Error::Backend(
-                        "rename undo identity no longer matches".into(),
-                    ));
                 }
+                // Not moving back means `old` is in place already: this undo is
+                // being repeated after a crash, or the rename never ran. The
+                // object there may carry a reconstructed ID as well, so its ID
+                // is not checked either.
                 if let Some(metadata) = source_metadata {
                     metadata.restore_durable(&old, self.manifest.durable())?;
                 }

@@ -858,3 +858,44 @@ fn undoing_a_write_to_a_read_only_file_works_in_fast_mode() {
     f.engine.abort(None).unwrap();
     assert_eq!(fs::read(f.source("obj")).unwrap(), b"old");
 }
+
+#[test]
+fn abort_restores_a_file_replaced_by_rename_twice() {
+    // How an editor saves a file, and how git writes its index: a temporary
+    // file renamed over the target. Undoing the second replacement recreates
+    // the first replacement's file, with a new NTFS ID.
+    let mut f = Fixture::new();
+    fs::write(f.source("a.txt"), b"v1").unwrap();
+    for bytes in [&b"v2"[..], &b"v3"[..]] {
+        f.create("t.tmp", bytes);
+        f.rename("t.tmp", "a.txt");
+    }
+    assert_eq!(fs::read(f.source("a.txt")).unwrap(), b"v3");
+    f.engine.abort(None).unwrap();
+    assert_eq!(fs::read(f.source("a.txt")).unwrap(), b"v1");
+    assert!(!f.source("t.tmp").exists());
+    assert_eq!(f.engine.diff(None, None).unwrap().pending_changes, 0);
+}
+
+#[test]
+fn abort_of_a_twice_replaced_file_is_repeatable_after_a_crash() {
+    let mut f = Fixture::new();
+    fs::write(f.source("a.txt"), b"v1").unwrap();
+    f.create("t.tmp", b"v2");
+    f.rename("t.tmp", "a.txt");
+    let checkpoint = f.engine.checkpoint(None).unwrap();
+    f.create("t.tmp", b"v3");
+    f.rename("t.tmp", "a.txt");
+    // Undoing the second replacement leaves a recreated `a.txt`.
+    f.engine.abort(Some(&checkpoint.id)).unwrap();
+    assert_eq!(fs::read(f.source("a.txt")).unwrap(), b"v2");
+    // A full abort that died while undoing the first replacement: the file is
+    // moved back already, the replaced one is not restored yet.
+    f.engine.manifest.rollback = Some(0);
+    f.engine.save().unwrap();
+    fs::rename(f.source("a.txt"), f.source("t.tmp")).unwrap();
+    let e = Engine::open(&f.engine.state).unwrap();
+    assert_eq!(fs::read(f.source("a.txt")).unwrap(), b"v1");
+    assert!(!f.source("t.tmp").exists());
+    assert_eq!(e.diff(None, None).unwrap().pending_changes, 0);
+}
