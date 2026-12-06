@@ -322,6 +322,30 @@ fn an_empty_directory_lists_as_empty() {
 
 #[test]
 #[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
+fn abort_leaves_out_a_file_the_host_removed() {
+    // Host writes during a through session are unsupported, but they must not
+    // leave a session that can be neither aborted nor stopped.
+    for deleted in [true, false] {
+        let (s, info) = Session::start("cbcow-through", false, &[("a.txt", "v1"), ("b.txt", "b1")]);
+        s.cmd(&info, "echo v2> t.tmp && move /y t.tmp a.txt && echo b2>> b.txt");
+        if deleted {
+            fs::remove_file(s.project.join("a.txt")).unwrap();
+        } else {
+            fs::rename(s.project.join("a.txt"), s.project.join("moved.txt")).unwrap();
+        }
+        fs::remove_file(s.project.join("b.txt")).unwrap();
+        s.abort(None);
+        assert_eq!(s.host("a.txt"), b"v1");
+        assert_eq!(s.host_names(""), if deleted { vec!["a.txt"] } else { vec!["a.txt", "moved.txt"] });
+        assert_eq!(s.pending(), 0);
+        assert_eq!(s.action(&["session", "stop"], &[])["status"], "stopped");
+        // The project can start another session.
+        s.start_sibling("cbcow-through", false);
+    }
+}
+
+#[test]
+#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
 fn helper_restart_preserves_pending_undo() {
     let (s, _) = Session::start("cbcow-through", false, &[("a.txt", "old")]);
     s.write(s.project.join("a.txt").to_str().unwrap(), "pending"); // an absolute project path works too

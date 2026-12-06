@@ -479,7 +479,7 @@ impl Engine {
         engine.records.retain(|r| r.id > accepted);
         if let Some(record) = pending {
             if record.id > accepted {
-                engine.undo_at(&record.undo, engine.manifest.live())?;
+                engine.undo_at(&record.undo, engine.manifest.live(), false)?;
             }
             engine.append(&Event::Undone(record.id))?;
         }
@@ -638,6 +638,25 @@ impl Engine {
             .into_os_string()
             .into_string()
             .map_err(|_| Error::Unsupported("non-Unicode path".into()))
+    }
+
+    /// Whether an undo step finds nothing at `path` to act on and may leave
+    /// it out. Only a through session shares its tree with the host, which
+    /// can delete, or move away, an object the session changed. The bytes
+    /// and metadata recorded for that object cannot bring it back, and a
+    /// step that fails here fails again on every later abort and stop: the
+    /// session could not be ended and its project could not start another.
+    /// A private tree has no other writer, so there the absence stays an
+    /// error.
+    fn removed_by_host(&self, path: &Path) -> Result<bool> {
+        if self.manifest.fs_mode == FilesystemMode::CbcowPrivate {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn snapshot(&self, path: &Path, id: u64, suffix: &str) -> Result<(Snapshot, u64)> {
@@ -929,7 +948,7 @@ impl Engine {
         let pending = self.pending_flush.take();
         if status < 0 {
             drop(pending);
-            self.undo_at(&record.undo, self.manifest.live())?;
+            self.undo_at(&record.undo, self.manifest.live(), false)?;
             self.append(&Event::Undone(record.id))?;
         } else {
             if self.manifest.durable() {
@@ -989,8 +1008,11 @@ impl Engine {
         }
     }
 
-    fn undo_at(&self, undo: &Undo, root: &Path) -> Result<()> {
-        self.undo_inner(undo, root)?;
+    /// `applied` says whether the record's mutation is known to have run:
+    /// false for a record that failed or was cut short between READY and
+    /// APPLIED.
+    fn undo_at(&self, undo: &Undo, root: &Path, applied: bool) -> Result<()> {
+        self.undo_inner(undo, root, applied)?;
         if self.manifest.durable() {
             let paths = match undo {
                 Undo::Rename { old, new, .. } => vec![old, new],
@@ -1009,12 +1031,16 @@ impl Engine {
         Ok(())
     }
 
-    fn undo_inner(&self, undo: &Undo, root: &Path) -> Result<()> {
+    fn undo_inner(&self, undo: &Undo, root: &Path, applied: bool) -> Result<()> {
         match undo {
             Undo::Remove { path } => remove(&root.join(path)),
             Undo::Restore { path, snapshot } => self.restore_snapshot(snapshot, &root.join(path)),
             Undo::Metadata { path, metadata } => {
-                metadata.restore_durable(&root.join(path), self.manifest.durable())
+                let target = root.join(path);
+                if self.removed_by_host(&target)? {
+                    return Ok(());
+                }
+                metadata.restore_durable(&target, self.manifest.durable())
             }
             Undo::Range {
                 path,
@@ -1023,6 +1049,9 @@ impl Engine {
                 segments,
             } => {
                 let target = root.join(path);
+                if self.removed_by_host(&target)? {
+                    return Ok(());
+                }
                 // Undo owns this temporary attribute change, including a failed
                 // write whose original file was already READONLY, and a file
                 // created READONLY and written through its creating handle
@@ -1076,9 +1105,10 @@ impl Engine {
                 // different ID at `new` does not mean that this move-back has
                 // happened. Every later record is undone before this one, which
                 // leaves `old` absent until the move-back: its absence is the
-                // proof, in every mode.
-                let move_back =
-                    new.exists() && (!live || identity(&new)? == *expected || !old.exists());
+                // proof, in every mode. A record that was not applied has no
+                // later record: there only the ID says whether the rename ran.
+                let move_back = new.exists()
+                    && (!live || identity(&new)? == *expected || (applied && !old.exists()));
                 if move_back {
                     let handle = if self.manifest.durable() {
                         // Recovery owns this metadata change; source_metadata in
@@ -1117,9 +1147,12 @@ impl Engine {
                 // Not moving back means `old` is in place already: this undo is
                 // being repeated after a crash, or the rename never ran. The
                 // object there may carry a reconstructed ID as well, so its ID
-                // is not checked either.
-                if let Some(metadata) = source_metadata {
-                    metadata.restore_durable(&old, self.manifest.durable())?;
+                // is not checked either. With the object at neither name, the
+                // host has removed it: what it replaced is still put back.
+                if !self.removed_by_host(&old)? {
+                    if let Some(metadata) = source_metadata {
+                        metadata.restore_durable(&old, self.manifest.durable())?;
+                    }
                 }
                 self.restore_snapshot(replaced, &new)
             }
@@ -1245,7 +1278,7 @@ impl Engine {
             }
         }
         for record in self.records.iter().rev().filter(|r| r.id > cursor) {
-            self.undo_at(&record.undo, root)?;
+            self.undo_at(&record.undo, root, true)?;
         }
         Ok(())
     }
@@ -1313,7 +1346,7 @@ impl Engine {
     fn rollback_to(&mut self, cursor: u64) -> Result<()> {
         while self.records.last().is_some_and(|r| r.id > cursor) {
             let record = self.records.last().unwrap();
-            self.undo_at(&record.undo, self.manifest.live())?;
+            self.undo_at(&record.undo, self.manifest.live(), true)?;
             self.append(&Event::Undone(record.id))?;
             self.records.pop();
         }
@@ -1398,7 +1431,7 @@ impl Engine {
             }
             for (root, cursor) in [(&old, from_cursor), (&new, to_cursor)] {
                 for record in self.records.iter().rev().filter(|r| r.id > cursor) {
-                    self.undo_at(&record.undo, root)?;
+                    self.undo_at(&record.undo, root, true)?;
                 }
             }
             let metadata_paths: BTreeSet<_> = self

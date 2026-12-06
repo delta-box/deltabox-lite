@@ -979,3 +979,92 @@ fn diff_of_a_deleted_file_leaves_its_directory_out() {
     f.engine.abort(None).unwrap();
     assert_eq!(fs::read(f.source("Src\\Main.js")).unwrap(), b"main");
 }
+
+#[test]
+fn abort_leaves_out_what_the_host_removed() {
+    // A through session shares its tree with the host. What the host deleted
+    // or moved away cannot be restored from range or metadata records; the
+    // rest of the abort still happens and the session stays usable.
+    let mut f = Fixture::new();
+    for (name, bytes) in [
+        ("a.txt", "v1"),
+        ("b.txt", "bbbb"),
+        ("c.txt", "c"),
+        ("d.txt", "d1"),
+    ] {
+        fs::write(f.source(name), bytes).unwrap();
+    }
+    // Replaced by a rename; the host deletes the replacement.
+    f.create("t.tmp", b"v2");
+    f.rename("t.tmp", "a.txt");
+    fs::remove_file(f.source("a.txt")).unwrap();
+    // Written in place; the host deletes the file.
+    f.write("b.txt", 0, b"XX");
+    fs::remove_file(f.source("b.txt")).unwrap();
+    // Metadata changed; the host deletes the file.
+    let record = f.engine.prepare(METADATA, "c.txt", "", 0, 0).unwrap();
+    f.engine.finish(record, 0).unwrap();
+    fs::remove_file(f.source("c.txt")).unwrap();
+    // Replaced by a rename; the host moves the replacement away.
+    f.create("u.tmp", b"d2");
+    f.rename("u.tmp", "d.txt");
+    fs::rename(f.source("d.txt"), f.source("moved.txt")).unwrap();
+
+    f.engine.diff(None, None).unwrap();
+    f.engine.abort(None).unwrap();
+    assert_eq!(f.names(""), ["a.txt", "d.txt", "moved.txt"]);
+    assert_eq!(fs::read(f.source("a.txt")).unwrap(), b"v1");
+    assert_eq!(fs::read(f.source("d.txt")).unwrap(), b"d1");
+    assert_eq!(fs::read(f.source("moved.txt")).unwrap(), b"d2");
+    assert_eq!(f.engine.diff(None, None).unwrap().pending_changes, 0);
+
+    f.create("n.txt", b"n");
+    f.engine.abort(None).unwrap();
+    assert!(!f.source("n.txt").exists());
+}
+
+#[test]
+fn abort_leaves_out_what_the_host_removed_after_a_restart() {
+    let mut f = Fixture::new();
+    fs::write(f.source("a.txt"), b"v1").unwrap();
+    fs::write(f.source("b.txt"), b"bbbb").unwrap();
+    f.create("t.tmp", b"v2");
+    f.rename("t.tmp", "a.txt");
+    f.write("b.txt", 0, b"XX");
+    fs::remove_file(f.source("a.txt")).unwrap();
+    fs::remove_file(f.source("b.txt")).unwrap();
+    // The abort was cut short before its first step.
+    f.engine.manifest.rollback = Some(0);
+    f.engine.save().unwrap();
+    let e = Engine::open(&f.engine.state).unwrap();
+    assert_eq!(f.names(""), ["a.txt"]);
+    assert_eq!(fs::read(f.source("a.txt")).unwrap(), b"v1");
+    assert_eq!(e.diff(None, None).unwrap().pending_changes, 0);
+}
+
+#[test]
+fn private_abort_still_fails_when_an_object_is_missing() {
+    // A private tree has no other writer: there a missing object is an error.
+    let mut f = Fixture::private(&[("b.txt", b"bbbb")]);
+    f.write("b.txt", 0, b"XX");
+    fs::remove_file(f.live("b.txt")).unwrap();
+    assert!(f.engine.abort(None).is_err());
+}
+
+#[test]
+fn an_unfinished_rename_whose_source_the_host_removed_keeps_the_target() {
+    // READY is written, the rename has not run, the host deletes the source.
+    // The target is the file that was to be replaced, not the renamed one.
+    let f = Fixture::new();
+    fs::write(f.source("old"), b"source").unwrap();
+    fs::write(f.source("new"), b"destination").unwrap();
+    let mut e = f.engine;
+    let _record = e.prepare(RENAME, "old", "new", 0, 0).unwrap();
+    fs::remove_file(e.manifest.source.join("old")).unwrap();
+    let e = Engine::open(&f.root.path().join("state")).unwrap();
+    assert!(!e.manifest.source.join("old").exists());
+    assert_eq!(
+        fs::read(e.manifest.source.join("new")).unwrap(),
+        b"destination"
+    );
+}
