@@ -301,6 +301,27 @@ fn abort_restores_deleted_and_renamed_files_under_their_own_names() {
 
 #[test]
 #[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
+fn an_empty_directory_lists_as_empty() {
+    for mode in ["cbcow-through", "cbcow-private"] {
+        let root = Rc::new(tempfile::tempdir().unwrap());
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join("empty")).unwrap();
+        fs::create_dir(project.join("full")).unwrap();
+        fs::write(project.join("full/f.txt"), "f").unwrap();
+        let (s, info) = Session::start_in(root, project, mode, false);
+        // `dir` exits 1 with "File Not Found" when the listing has no entry at
+        // all; a directory of a disk volume always lists "." and "..".
+        let listing = s.cmd(&info, "dir /a empty && dir /a full");
+        let text = listing["stdout"].as_str().unwrap();
+        assert_eq!(text.matches("<DIR>").count(), 4, "{mode}: {text}");
+        assert!(text.contains("f.txt"), "{mode}: {text}");
+        let listing = s.cmd(&info, "echo x> empty\\now.txt && dir /b empty");
+        assert_eq!(listing["stdout"].as_str().unwrap().trim(), "now.txt", "{mode}");
+    }
+}
+
+#[test]
+#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
 fn helper_restart_preserves_pending_undo() {
     let (s, _) = Session::start("cbcow-through", false, &[("a.txt", "old")]);
     s.write(s.project.join("a.txt").to_str().unwrap(), "pending"); // an absolute project path works too
