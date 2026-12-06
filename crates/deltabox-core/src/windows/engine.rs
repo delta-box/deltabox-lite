@@ -605,6 +605,41 @@ impl Engine {
             .check_view_path(Path::new(relative), write)
     }
 
+    /// `relative` with the part that exists spelled the way the backing file
+    /// system holds it. The view is case-insensitive: a caller may type any
+    /// case, and WinFsp hands over the name of an open file in upper case
+    /// (the bridge returns no normalized name). An undo record made from such
+    /// a name would restore `ReadMe.md` as `README.MD`.
+    fn spelled(&self, relative: &str) -> Result<String> {
+        let live = self.manifest.live();
+        let mut existing = live.to_path_buf();
+        existing.extend(Path::new(relative.trim_start_matches(['/', '\\'])).components());
+        let mut missing = Vec::new();
+        while existing != live {
+            match fs::symlink_metadata(&existing) {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(name) = existing.file_name() else {
+                        break;
+                    };
+                    missing.push(name.to_owned());
+                    existing.pop();
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let actual = existing.canonicalize()?;
+        let mut actual = actual
+            .strip_prefix(live)
+            .map_err(|_| Error::Backend("path escaped backing project".into()))?
+            .to_path_buf();
+        actual.extend(missing.into_iter().rev());
+        actual
+            .into_os_string()
+            .into_string()
+            .map_err(|_| Error::Unsupported("non-Unicode path".into()))
+    }
+
     fn snapshot(&self, path: &Path, id: u64, suffix: &str) -> Result<(Snapshot, u64)> {
         let m = match fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -676,6 +711,15 @@ impl Engine {
             }
             return Err(Error::Backend("cannot mutate the view root".into()));
         }
+        // A delete or a rename names its object the way the caller, or WinFsp,
+        // spelled it; the undo record must hold the name the object has.
+        let spelled;
+        let relative = if op == DELETE || op == RENAME {
+            spelled = self.spelled(relative)?;
+            spelled.as_str()
+        } else {
+            relative
+        };
         let id = self.manifest.next_id;
         self.manifest.next_id += 1;
         let mut touched = vec![relative.into()];
@@ -758,6 +802,9 @@ impl Engine {
             }
             RENAME => {
                 let target = self.path(second, true)?;
+                // A replaced file is restored under the name it had.
+                let second = self.spelled(second)?;
+                let second = second.as_str();
                 if path.is_dir() {
                     for entry in walkdir::WalkDir::new(&path) {
                         let entry = entry.map_err(|e| Error::Backend(e.to_string()))?;
@@ -1337,6 +1384,14 @@ impl Engine {
                         .iter()
                         .any(|parent| parent != path && Path::new(path).starts_with(parent))
                     {
+                        // The directory a touched path lies in is not a change.
+                        // Without it in both trees, a deleted file would report
+                        // its directory as deleted too.
+                        if let Some(parent) = Path::new(path).parent() {
+                            if self.manifest.live().join(parent).is_dir() {
+                                fs::create_dir_all(root.join(parent))?;
+                            }
+                        }
                         copy_tree(&self.manifest.live().join(path), &root.join(path))?;
                     }
                 }

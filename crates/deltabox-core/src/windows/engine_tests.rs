@@ -101,6 +101,24 @@ impl Fixture {
         fs::rename(self.live(old), self.live(new)).unwrap();
         self.engine.finish(record, 0).unwrap();
     }
+    fn delete(&mut self, name: &str) {
+        let record = self.engine.prepare(DELETE, name, "", 0, 0).unwrap();
+        remove(&self.live(name)).unwrap();
+        self.engine.finish(record, 0).unwrap();
+    }
+    /// The names in a directory of the backing project, as the disk spells them.
+    fn names(&self, directory: &str) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(self.source(directory))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+    fn changes(&self) -> Vec<(String, crate::changeset::ChangeKind)> {
+        let diff = self.engine.diff(None, None).unwrap();
+        diff.changes.into_iter().map(|c| (c.path, c.kind)).collect()
+    }
 }
 
 #[test]
@@ -898,4 +916,66 @@ fn abort_of_a_twice_replaced_file_is_repeatable_after_a_crash() {
     assert_eq!(fs::read(f.source("a.txt")).unwrap(), b"v1");
     assert!(!f.source("t.tmp").exists());
     assert_eq!(e.diff(None, None).unwrap().pending_changes, 0);
+}
+
+#[test]
+fn undo_and_diff_keep_the_names_the_objects_had() {
+    use crate::changeset::ChangeKind::{Added, Deleted, Modified};
+    // WinFsp names an open file in upper case, and a caller may type any case.
+    let mut f = Fixture::new();
+    fs::create_dir_all(f.source("Src\\Lib")).unwrap();
+    for name in [
+        "ReadMe.md",
+        "keep.txt",
+        "Old.txt",
+        "Src\\Main.js",
+        "Src\\Lib\\util.JS",
+    ] {
+        fs::write(f.source(name), name).unwrap();
+    }
+    f.delete("README.MD");
+    f.rename("KEEP.TXT", "kept.txt");
+    f.create("t.tmp", b"new");
+    f.rename("T.TMP", "OLD.TXT");
+    for name in ["SRC\\LIB\\UTIL.JS", "SRC\\LIB", "SRC\\MAIN.JS", "SRC"] {
+        f.delete(name);
+    }
+    let mut changes = f.changes();
+    changes.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        changes,
+        [
+            ("Old.txt", Modified),
+            ("ReadMe.md", Deleted),
+            ("Src", Deleted),
+            ("Src/Lib", Deleted),
+            ("Src/Lib/util.JS", Deleted),
+            ("Src/Main.js", Deleted),
+            ("keep.txt", Deleted),
+            ("kept.txt", Added),
+        ]
+        .map(|(path, kind)| (path.to_owned(), kind))
+    );
+    f.engine.abort(None).unwrap();
+    assert_eq!(f.names(""), ["Old.txt", "ReadMe.md", "Src", "keep.txt"]);
+    assert_eq!(f.names("Src"), ["Lib", "Main.js"]);
+    assert_eq!(f.names("Src\\Lib"), ["util.JS"]);
+    assert_eq!(fs::read(f.source("Old.txt")).unwrap(), b"Old.txt");
+}
+
+#[test]
+fn diff_of_a_deleted_file_leaves_its_directory_out() {
+    let mut f = Fixture::new();
+    fs::create_dir(f.source("Src")).unwrap();
+    fs::write(f.source("Src\\Main.js"), b"main").unwrap();
+    f.delete("Src\\Main.js");
+    assert_eq!(
+        f.changes(),
+        [(
+            "Src/Main.js".to_owned(),
+            crate::changeset::ChangeKind::Deleted
+        )]
+    );
+    f.engine.abort(None).unwrap();
+    assert_eq!(fs::read(f.source("Src\\Main.js")).unwrap(), b"main");
 }

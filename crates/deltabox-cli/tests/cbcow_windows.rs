@@ -281,6 +281,26 @@ fn abort_restores_a_file_replaced_by_rename_twice() {
 
 #[test]
 #[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
+fn abort_restores_deleted_and_renamed_files_under_their_own_names() {
+    let (s, info) = Session::start(
+        "cbcow-through",
+        false,
+        &[("ReadMe.md", "readme"), ("keep.txt", "keep"), ("Src/Main.js", "main"), ("Src/Lib/util.JS", "util")],
+    );
+    s.cmd(&info, "del ReadMe.md && ren keep.txt kept.txt && rmdir /s /q Src");
+    let diff = s.action(&["diff"], &["--json"]);
+    let mut changed: Vec<_> = diff["changes"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
+    changed.sort();
+    assert_eq!(changed, ["ReadMe.md", "Src", "Src/Lib", "Src/Lib/util.JS", "Src/Main.js", "keep.txt", "kept.txt"]);
+    s.abort(None);
+    assert_eq!(s.host_names(""), ["ReadMe.md", "Src", "keep.txt"]);
+    assert_eq!(s.host_names("Src"), ["Lib", "Main.js"]);
+    assert_eq!(s.host_names("Src/Lib"), ["util.JS"]);
+    assert_eq!(s.host("Src/Lib/util.JS"), b"util");
+}
+
+#[test]
+#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
 fn helper_restart_preserves_pending_undo() {
     let (s, _) = Session::start("cbcow-through", false, &[("a.txt", "old")]);
     s.write(s.project.join("a.txt").to_str().unwrap(), "pending"); // an absolute project path works too
