@@ -1052,6 +1052,21 @@ fn private_abort_still_fails_when_an_object_is_missing() {
 }
 
 #[test]
+fn a_rename_to_another_name_of_the_same_object_is_refused() {
+    // An 8.3 alias reaches the engine the same way; a hard link exists on
+    // every NTFS volume. Undoing such a rename would remove the object.
+    let mut f = Fixture::new();
+    fs::write(f.source("a.txt"), b"v1").unwrap();
+    fs::hard_link(f.source("a.txt"), f.source("b.txt")).unwrap();
+    assert!(f.engine.prepare(RENAME, "a.txt", "b.txt", 0, 0).is_err());
+    assert_eq!(f.engine.diff(None, None).unwrap().pending_changes, 0);
+    f.create("n.txt", b"n");
+    f.engine.abort(None).unwrap();
+    assert_eq!(f.names(""), ["a.txt", "b.txt"]);
+    assert_eq!(fs::read(f.source("b.txt")).unwrap(), b"v1");
+}
+
+#[test]
 fn an_unfinished_rename_whose_source_the_host_removed_keeps_the_target() {
     // READY is written, the rename has not run, the host deletes the source.
     // The target is the file that was to be replaced, not the renamed one.

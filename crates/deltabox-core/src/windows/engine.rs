@@ -821,6 +821,14 @@ impl Engine {
             }
             RENAME => {
                 let target = self.path(second, true)?;
+                // Another name of the object itself: an 8.3 alias, a hard
+                // link, a spelling the bridge's comparison does not fold.
+                // The undo would take the object for the file it replaced.
+                if target.exists() && identity(&target)? == identity(&path)? {
+                    return Err(Error::Unsupported(
+                        "renaming an object to another name of itself".into(),
+                    ));
+                }
                 // A replaced file is restored under the name it had.
                 let second = self.spelled(second)?;
                 let second = second.as_str();
