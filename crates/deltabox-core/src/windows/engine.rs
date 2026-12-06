@@ -1444,9 +1444,13 @@ impl Engine {
                     self.undo_at(&record.undo, root, true)?;
                 }
             }
+            // Only a metadata change made between the two cursors can differ
+            // between the trees; the times of a directory that each tree
+            // creates for itself always do.
             let metadata_paths: BTreeSet<_> = self
                 .records
                 .iter()
+                .filter(|r| r.id > min)
                 .filter_map(|r| match &r.undo {
                     Undo::Metadata { path, .. } => Some(path.replace('/', "\\").to_lowercase()),
                     _ => None,

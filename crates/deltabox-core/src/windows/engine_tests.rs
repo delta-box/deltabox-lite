@@ -1103,3 +1103,23 @@ fn an_unfinished_rename_whose_source_the_host_removed_keeps_the_target() {
         b"destination"
     );
 }
+
+#[test]
+fn diff_ignores_a_metadata_change_made_before_its_window() {
+    let mut f = Fixture::new();
+    fs::create_dir(f.source("Src")).unwrap();
+    fs::write(f.source("Src\\Main.js"), b"main").unwrap();
+    let record = f.engine.prepare(METADATA, "Src", "", 0, 0).unwrap();
+    f.engine.finish(record, 0).unwrap();
+    let checkpoint = f.engine.checkpoint(None).unwrap();
+    f.delete("Src\\Main.js");
+    let diff = f.engine.diff(Some(&checkpoint.id), None).unwrap();
+    let changes: Vec<_> = diff.changes.into_iter().map(|c| (c.path, c.kind)).collect();
+    assert_eq!(
+        changes,
+        [(
+            "Src/Main.js".to_owned(),
+            crate::changeset::ChangeKind::Deleted
+        )]
+    );
+}
