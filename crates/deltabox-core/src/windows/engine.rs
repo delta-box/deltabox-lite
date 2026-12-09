@@ -193,10 +193,11 @@ enum Undo {
         metadata: Metadata,
         segments: Vec<Segment>,
     },
+    // A journal written by an earlier build also has an `identity` field
+    // here; it is skipped when read.
     Rename {
         old: String,
         new: String,
-        identity: u64,
         replaced: Snapshot,
         #[serde(default)]
         source_metadata: Option<Metadata>,
@@ -479,7 +480,7 @@ impl Engine {
         engine.records.retain(|r| r.id > accepted);
         if let Some(record) = pending {
             if record.id > accepted {
-                engine.undo_at(&record.undo, engine.manifest.live(), false)?;
+                engine.undo_at(&record.undo, engine.manifest.live())?;
             }
             engine.append(&Event::Undone(record.id))?;
         }
@@ -857,7 +858,6 @@ impl Engine {
                     Undo::Rename {
                         old: relative.into(),
                         new: second.into(),
-                        identity: identity(&path)?,
                         replaced,
                         source_metadata: Some(Metadata::read(&path)?),
                     },
@@ -958,7 +958,7 @@ impl Engine {
         let pending = self.pending_flush.take();
         if status < 0 {
             drop(pending);
-            self.undo_at(&record.undo, self.manifest.live(), false)?;
+            self.undo_at(&record.undo, self.manifest.live())?;
             self.append(&Event::Undone(record.id))?;
         } else {
             if self.manifest.durable() {
@@ -1018,11 +1018,8 @@ impl Engine {
         }
     }
 
-    /// `applied` says whether the record's mutation is known to have run:
-    /// false for a record that failed or was cut short between READY and
-    /// APPLIED.
-    fn undo_at(&self, undo: &Undo, root: &Path, applied: bool) -> Result<()> {
-        self.undo_inner(undo, root, applied)?;
+    fn undo_at(&self, undo: &Undo, root: &Path) -> Result<()> {
+        self.undo_inner(undo, root)?;
         if self.manifest.durable() {
             let paths = match undo {
                 Undo::Rename { old, new, .. } => vec![old, new],
@@ -1041,7 +1038,7 @@ impl Engine {
         Ok(())
     }
 
-    fn undo_inner(&self, undo: &Undo, root: &Path, applied: bool) -> Result<()> {
+    fn undo_inner(&self, undo: &Undo, root: &Path) -> Result<()> {
         match undo {
             Undo::Remove { path } => remove(&root.join(path)),
             Undo::Restore { path, snapshot } => self.restore_snapshot(snapshot, &root.join(path)),
@@ -1103,23 +1100,16 @@ impl Engine {
             Undo::Rename {
                 old,
                 new,
-                identity: expected,
                 replaced,
                 source_metadata,
             } => {
                 let (old, new) = (root.join(old), root.join(new));
-                // Scratch objects have new file IDs; live recovery uses stable IDs for idempotence.
-                let live = root == self.manifest.live();
-                // Undoing a later delete or a later replacing rename
-                // reconstructs the renamed object with a new NTFS ID, so a
-                // different ID at `new` does not mean that this move-back has
-                // happened. Every later record is undone before this one, which
-                // leaves `old` absent until the move-back: its absence is the
-                // proof, in every mode. A record that was not applied has no
-                // later record: there only the ID says whether the rename ran.
-                let move_back = new.exists()
-                    && (!live || identity(&new)? == *expected || (applied && !old.exists()));
-                if move_back {
+                // The two names decide, as in the Linux engine. Every later
+                // record is undone before this one, which leaves `old` absent
+                // from the rename until the move-back. A record that was cut
+                // short between READY and APPLIED has `old` in place when the
+                // rename did not run and absent when it did.
+                if new.exists() && !old.exists() {
                     let handle = if self.manifest.durable() {
                         // Recovery owns this metadata change; source_metadata in
                         // READY makes a crash during READONLY clearing repeatable.
@@ -1142,9 +1132,6 @@ impl Engine {
                     } else {
                         None
                     };
-                    if old.exists() {
-                        remove(&old)?;
-                    }
                     fs::create_dir_all(old.parent().unwrap())?;
                     fs::rename(&new, &old)?;
                     if let Some(metadata) = source_metadata {
@@ -1155,10 +1142,9 @@ impl Engine {
                     }
                 }
                 // Not moving back means `old` is in place already: this undo is
-                // being repeated after a crash, or the rename never ran. The
-                // object there may carry a reconstructed ID as well, so its ID
-                // is not checked either. With the object at neither name, the
-                // host has removed it: what it replaced is still put back.
+                // being repeated after a crash, or the rename never ran. With
+                // the object at neither name, the host has removed it: what it
+                // replaced is still put back.
                 if !self.removed_by_host(&old)? {
                     if let Some(metadata) = source_metadata {
                         metadata.restore_durable(&old, self.manifest.durable())?;
@@ -1288,7 +1274,7 @@ impl Engine {
             }
         }
         for record in self.records.iter().rev().filter(|r| r.id > cursor) {
-            self.undo_at(&record.undo, root, true)?;
+            self.undo_at(&record.undo, root)?;
         }
         Ok(())
     }
@@ -1356,7 +1342,7 @@ impl Engine {
     fn rollback_to(&mut self, cursor: u64) -> Result<()> {
         while self.records.last().is_some_and(|r| r.id > cursor) {
             let record = self.records.last().unwrap();
-            self.undo_at(&record.undo, self.manifest.live(), true)?;
+            self.undo_at(&record.undo, self.manifest.live())?;
             self.append(&Event::Undone(record.id))?;
             self.records.pop();
         }
@@ -1441,7 +1427,7 @@ impl Engine {
             }
             for (root, cursor) in [(&old, from_cursor), (&new, to_cursor)] {
                 for record in self.records.iter().rev().filter(|r| r.id > cursor) {
-                    self.undo_at(&record.undo, root, true)?;
+                    self.undo_at(&record.undo, root)?;
                 }
             }
             // Only a metadata change made between the two cursors can differ

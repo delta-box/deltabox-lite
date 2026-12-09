@@ -123,7 +123,9 @@ Only one active CB-CoW session may lease a project. Host writes outside the
 coordinated command path during `cbcow-through` are unsupported. On Windows an
 abort then still puts every path the session changed back to its recorded
 state, replacing what the host wrote there, and leaves out a file the host has
-deleted or moved away. Fast macOS through mode uses this exclusive-writer
+deleted or moved away. A rename is undone by its two names alone, as on Linux:
+a file the host put at the old name stays there, and the renamed object is not
+brought back. Fast macOS through mode uses this exclusive-writer
 contract to avoid an FSEvents sentinel wait on every `exec`; pending counts
 and aggregate storage-limit checks become synchronous at the next status,
 diff, or commit boundary. Strict macOS through

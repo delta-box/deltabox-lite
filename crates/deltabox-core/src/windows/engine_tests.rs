@@ -1087,9 +1087,30 @@ fn a_rename_to_another_name_of_the_same_object_is_refused() {
 }
 
 #[test]
-fn an_unfinished_rename_whose_source_the_host_removed_keeps_the_target() {
+fn an_unfinished_rename_that_did_not_run_keeps_both_files() {
+    // READY is written and the rename has not run: each name still holds its
+    // own file, and recovery moves nothing.
+    let f = Fixture::new();
+    fs::write(f.source("old"), b"source").unwrap();
+    fs::write(f.source("new"), b"destination").unwrap();
+    let mut e = f.engine;
+    let _record = e.prepare(RENAME, "old", "new", 0, 0).unwrap();
+    for _ in 0..2 {
+        e = Engine::open(&f.root.path().join("state")).unwrap();
+        assert_eq!(fs::read(e.manifest.source.join("old")).unwrap(), b"source");
+        assert_eq!(
+            fs::read(e.manifest.source.join("new")).unwrap(),
+            b"destination"
+        );
+    }
+}
+
+#[test]
+fn an_unfinished_rename_whose_source_the_host_removed_recovers() {
     // READY is written, the rename has not run, the host deletes the source.
-    // The target is the file that was to be replaced, not the renamed one.
+    // By the names this is a rename that ran: the file at the target moves to
+    // the old name. The file that was to be replaced is still put back, and
+    // the session opens.
     let f = Fixture::new();
     fs::write(f.source("old"), b"source").unwrap();
     fs::write(f.source("new"), b"destination").unwrap();
@@ -1097,11 +1118,15 @@ fn an_unfinished_rename_whose_source_the_host_removed_keeps_the_target() {
     let _record = e.prepare(RENAME, "old", "new", 0, 0).unwrap();
     fs::remove_file(e.manifest.source.join("old")).unwrap();
     let e = Engine::open(&f.root.path().join("state")).unwrap();
-    assert!(!e.manifest.source.join("old").exists());
+    assert_eq!(
+        fs::read(e.manifest.source.join("old")).unwrap(),
+        b"destination"
+    );
     assert_eq!(
         fs::read(e.manifest.source.join("new")).unwrap(),
         b"destination"
     );
+    assert_eq!(e.diff(None, None).unwrap().pending_changes, 0);
 }
 
 #[test]
