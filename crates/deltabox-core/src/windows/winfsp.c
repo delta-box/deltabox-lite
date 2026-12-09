@@ -390,8 +390,19 @@ static NTSTATUS get_security(FSP_FILE_SYSTEM *fs,PVOID context,PSECURITY_DESCRIP
 }
 
 typedef struct { WIN32_FIND_DATAW data; } DIR_ENTRY;
+/* One total order for the listing and its marker: ".", "..", then the names. */
+static int name_rank(const WCHAR *name) {
+    if (name[0]==L'.' && !name[1]) return 0;
+    if (name[0]==L'.' && name[1]==L'.' && !name[2]) return 1;
+    return 2;
+}
+static int compare_names(const WCHAR *left,const WCHAR *right) {
+    int l=name_rank(left),r=name_rank(right);
+    if (l!=r || l<2) return l-r;
+    return CompareStringOrdinal(left,-1,right,-1,TRUE)-CSTR_EQUAL;
+}
 static int compare_entries(const void *left,const void *right) {
-    return CompareStringOrdinal(((const DIR_ENTRY *)left)->data.cFileName,-1,((const DIR_ENTRY *)right)->data.cFileName,-1,TRUE)-CSTR_EQUAL;
+    return compare_names(((const DIR_ENTRY *)left)->data.cFileName,((const DIR_ENTRY *)right)->data.cFileName);
 }
 static NTSTATUS read_directory(FSP_FILE_SYSTEM *fs,PVOID context,PWSTR pattern,PWSTR marker,PVOID buffer,ULONG length,PULONG transferred) {
     (void)pattern; DB_FILE *file=(DB_FILE *)context;
@@ -418,8 +429,21 @@ static NTSTATUS read_directory(FSP_FILE_SYSTEM *fs,PVOID context,PWSTR pattern,P
     if (!search) {free(path);free(name);return STATUS_INSUFFICIENT_RESOURCES;}
     wcscpy_s(search,plen+3,path); wcscat_s(search,plen+3,L"\\*");
     DIR_ENTRY *entries=(DIR_ENTRY *)calloc(capacity,sizeof(DIR_ENTRY));
-    WIN32_FIND_DATAW data; HANDLE find=FindFirstFileW(search,&data); free(search);
+    WIN32_FIND_DATAW data; HANDLE find=FindFirstFileW(search,&data); DWORD find_error=GetLastError(); free(search);
     if (!entries) { if(find!=INVALID_HANDLE_VALUE)FindClose(find);free(path);free(name);return STATUS_INSUFFICIENT_RESOURCES; }
+    /* Every directory of the view lists "." and "..", as a directory of a disk
+       volume does. With no entry at all, the first query of an empty directory
+       answers "no such file": `dir`, Node and git then fail on it. Both carry
+       this directory's own times, so nothing of the host parent shows. */
+    BY_HANDLE_FILE_INFORMATION own;
+    if (GetFileInformationByHandle(file->handle,&own)) {
+        for (int dots=1;dots<=2;dots++) {
+            WIN32_FIND_DATAW *d=&entries[count++].data;
+            d->dwFileAttributes=own.dwFileAttributes; d->ftCreationTime=own.ftCreationTime;
+            d->ftLastAccessTime=own.ftLastAccessTime; d->ftLastWriteTime=own.ftLastWriteTime;
+            wcscpy_s(d->cFileName,MAX_PATH,dots==1?L".":L"..");
+        }
+    } else status=last_error();
     if (find!=INVALID_HANDLE_VALUE) {
         do {
             if (!wcscmp(data.cFileName,L".") || !wcscmp(data.cFileName,L"..")) continue;
@@ -430,17 +454,19 @@ static NTSTATUS read_directory(FSP_FILE_SYSTEM *fs,PVOID context,PWSTR pattern,P
             entries[count++].data=data;
         } while (FindNextFileW(find,&data));
         FindClose(find);
-    } else if (GetLastError()!=ERROR_FILE_NOT_FOUND) status=last_error();
+    } else if (find_error!=ERROR_FILE_NOT_FOUND) status=db_status_from_win32(find_error);
     qsort(entries,count,sizeof(DIR_ENTRY),compare_entries);
     *transferred=0;
     BOOL exhausted=TRUE;
     for(size_t i=0;NT_SUCCESS(status) && i<count;i++) {
         WIN32_FIND_DATAW *d=&entries[i].data;
-        if(marker && CompareStringOrdinal(d->cFileName,-1,marker,-1,TRUE)!=CSTR_GREATER_THAN) continue;
+        if(marker && compare_names(d->cFileName,marker)<=0) continue;
         size_t nlen=wcslen(name),dlen=wcslen(d->cFileName);
-        WCHAR *child=(WCHAR *)calloc(nlen+dlen+2,sizeof(WCHAR)); if(!child){status=STATUS_INSUFFICIENT_RESOURCES;break;}
-        wcscpy_s(child,nlen+dlen+2,name);wcscat_s(child,nlen+dlen+2,L"\\");wcscat_s(child,nlen+dlen+2,d->cFileName);
-        NTSTATUS allowed=db_check(owner(fs)->engine,child,FALSE);free(child);if(!NT_SUCCESS(allowed))continue;
+        if(name_rank(d->cFileName)==2) {
+            WCHAR *child=(WCHAR *)calloc(nlen+dlen+2,sizeof(WCHAR)); if(!child){status=STATUS_INSUFFICIENT_RESOURCES;break;}
+            wcscpy_s(child,nlen+dlen+2,name);wcscat_s(child,nlen+dlen+2,L"\\");wcscat_s(child,nlen+dlen+2,d->cFileName);
+            NTSTATUS allowed=db_check(owner(fs)->engine,child,FALSE);free(child);if(!NT_SUCCESS(allowed))continue;
+        }
         union { FSP_FSCTL_DIR_INFO align; BYTE bytes[sizeof(FSP_FSCTL_DIR_INFO)+520]; } entry={0};
         FSP_FSCTL_DIR_INFO *di=(FSP_FSCTL_DIR_INFO *)entry.bytes;
         di->Size=(UINT16)(FIELD_OFFSET(FSP_FSCTL_DIR_INFO,FileNameBuf)+dlen*sizeof(WCHAR));
