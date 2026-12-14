@@ -128,8 +128,28 @@ impl Session {
         value
     }
 
+    /// Run one `cmd.exe` line in the view of the session `info` reports; it
+    /// must exit 0. `cmd.exe` cannot start in a UNC directory, hence the `cd`.
+    fn cmd(&self, info: &Value, line: &str) -> Value {
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+        let line = format!("cd /d {} && {line}", info["mountpoint"].as_str().unwrap());
+        let value = self.action(&["exec"], &["--", shell.to_str().unwrap(), "/d", "/c", &line]);
+        assert_eq!(value["exit_code"], 0, "{line}: {value}");
+        value
+    }
+
     fn host(&self, name: &str) -> Vec<u8> {
         fs::read(self.project.join(name)).unwrap()
+    }
+
+    /// The names in a directory of the project, as the disk spells them.
+    fn host_names(&self, directory: &str) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(self.project.join(directory))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
     }
 }
 
@@ -237,6 +257,128 @@ fn abort_restores_a_checkpointed_file_after_truncate_and_append() {
     s.powershell("$f=[IO.File]::OpenWrite('a.txt'); try {$f.SetLength(2)} finally {$f.Dispose()}; Add-Content -LiteralPath 'a.txt' -Value 'append'");
     s.abort(Some(&checkpoint));
     assert_eq!(s.host("a.txt"), b"checkpoint");
+}
+
+#[test]
+#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
+fn abort_restores_a_file_replaced_by_rename_twice() {
+    // An editor's save, or git writing its index: a temporary file renamed
+    // over the target, more than once in a session.
+    let (s, info) = Session::start("cbcow-through", false, &[("a.txt", "v1")]);
+    for version in ["v2", "v3"] {
+        s.cmd(&info, &format!("echo {version}> t.tmp && move /y t.tmp a.txt"));
+    }
+    assert!(s.host("a.txt").starts_with(b"v3"));
+    s.abort(None);
+    assert_eq!(s.host("a.txt"), b"v1");
+    assert_eq!(s.host_names(""), ["a.txt"]);
+    assert_eq!(s.pending(), 0);
+    // The session is still usable.
+    s.write("a.txt", "again");
+    s.abort(None);
+    assert_eq!(s.host("a.txt"), b"v1");
+}
+
+#[test]
+#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
+fn abort_restores_deleted_and_renamed_files_under_their_own_names() {
+    let (s, info) = Session::start(
+        "cbcow-through",
+        false,
+        &[("ReadMe.md", "readme"), ("keep.txt", "keep"), ("Src/Main.js", "main"), ("Src/Lib/util.JS", "util")],
+    );
+    s.cmd(&info, "echo new> SRC\\LIB\\New.txt && del SRC\\LIB\\UTIL.JS");
+    let diff = s.action(&["diff"], &["--json"]);
+    let mut changed: Vec<_> = diff["changes"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
+    changed.sort();
+    assert_eq!(changed, ["Src/Lib/New.txt", "Src/Lib/util.JS"]);
+    s.abort(None);
+    s.cmd(&info, "del ReadMe.md && ren keep.txt kept.txt && rmdir /s /q Src");
+    let diff = s.action(&["diff"], &["--json"]);
+    let mut changed: Vec<_> = diff["changes"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
+    changed.sort();
+    assert_eq!(changed, ["ReadMe.md", "Src", "Src/Lib", "Src/Lib/util.JS", "Src/Main.js", "keep.txt", "kept.txt"]);
+    s.abort(None);
+    assert_eq!(s.host_names(""), ["ReadMe.md", "Src", "keep.txt"]);
+    assert_eq!(s.host_names("Src"), ["Lib", "Main.js"]);
+    assert_eq!(s.host_names("Src/Lib"), ["util.JS"]);
+    assert_eq!(s.host("Src/Lib/util.JS"), b"util");
+}
+
+#[test]
+#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
+fn an_empty_directory_lists_as_empty() {
+    for mode in ["cbcow-through", "cbcow-private"] {
+        let root = Rc::new(tempfile::tempdir().unwrap());
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join("empty")).unwrap();
+        fs::create_dir(project.join("full")).unwrap();
+        fs::write(project.join("full/f.txt"), "f").unwrap();
+        let (s, info) = Session::start_in(root, project, mode, false);
+        // `dir` exits 1 with "File Not Found" when the listing has no entry at
+        // all; a directory of a disk volume always lists "." and "..".
+        let listing = s.cmd(&info, "dir /a empty && dir /a full");
+        let text = listing["stdout"].as_str().unwrap();
+        assert_eq!(text.matches("<DIR>").count(), 4, "{mode}: {text}");
+        assert!(text.contains("f.txt"), "{mode}: {text}");
+        let listing = s.cmd(&info, "echo x> empty\\now.txt && dir /b empty");
+        assert_eq!(listing["stdout"].as_str().unwrap().trim(), "now.txt", "{mode}");
+    }
+}
+
+#[test]
+#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
+fn a_large_directory_lists_every_name_once() {
+    // More entries than one answer of the bridge holds, and names that sort
+    // before ".": a listing continues after the last name it returned.
+    let special = [
+        "!bang", "#hash", "$dollar", "%pct", "&amp", "'quote", "(paren)", "+plus", ",comma", "-dash", ".hidden", "..double", "...triple",
+        "@at", "[br]", "^caret", "_under", "`tick", "{brace}", "~tilde", "UPPER.TXT", "lower.txt", "MiXeD.Txt",
+    ];
+    for mode in ["cbcow-through", "cbcow-private"] {
+        let root = Rc::new(tempfile::tempdir().unwrap());
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join("big/sub.d")).unwrap();
+        fs::create_dir(project.join("big/.dotdir")).unwrap();
+        for name in special {
+            fs::write(project.join("big").join(name), "x").unwrap();
+        }
+        for i in 0..1500 {
+            fs::write(project.join(format!("big/f{i:05}.txt")), "").unwrap();
+        }
+        for i in 0..20 {
+            fs::write(project.join(format!("big/{}-{i}.txt", "W".repeat(150))), "").unwrap();
+        }
+        let (s, info) = Session::start_in(root, project, mode, false);
+        let listing = s.cmd(&info, "dir /a /b big");
+        let mut seen: Vec<_> = listing["stdout"].as_str().unwrap().lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
+        seen.sort();
+        assert_eq!(seen, s.host_names("big"), "{mode}");
+    }
+}
+
+#[test]
+#[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
+fn abort_leaves_out_a_file_the_host_removed() {
+    // Host writes during a through session are unsupported, but they must not
+    // leave a session that can be neither aborted nor stopped.
+    for deleted in [true, false] {
+        let (s, info) = Session::start("cbcow-through", false, &[("a.txt", "v1"), ("b.txt", "b1")]);
+        s.cmd(&info, "echo v2> t.tmp && move /y t.tmp a.txt && echo b2>> b.txt");
+        if deleted {
+            fs::remove_file(s.project.join("a.txt")).unwrap();
+        } else {
+            fs::rename(s.project.join("a.txt"), s.project.join("moved.txt")).unwrap();
+        }
+        fs::remove_file(s.project.join("b.txt")).unwrap();
+        s.abort(None);
+        assert_eq!(s.host("a.txt"), b"v1");
+        assert_eq!(s.host_names(""), if deleted { vec!["a.txt"] } else { vec!["a.txt", "moved.txt"] });
+        assert_eq!(s.pending(), 0);
+        assert_eq!(s.action(&["session", "stop"], &[])["status"], "stopped");
+        // The project can start another session.
+        s.start_sibling("cbcow-through", false);
+    }
 }
 
 #[test]

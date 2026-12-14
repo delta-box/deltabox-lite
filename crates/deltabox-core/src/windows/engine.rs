@@ -193,10 +193,11 @@ enum Undo {
         metadata: Metadata,
         segments: Vec<Segment>,
     },
+    // A journal written by an earlier build also has an `identity` field
+    // here; it is skipped when read.
     Rename {
         old: String,
         new: String,
-        identity: u64,
         replaced: Snapshot,
         #[serde(default)]
         source_metadata: Option<Metadata>,
@@ -605,6 +606,60 @@ impl Engine {
             .check_view_path(Path::new(relative), write)
     }
 
+    /// `relative` with the part that exists spelled the way the backing file
+    /// system holds it. The view is case-insensitive: a caller may type any
+    /// case, and WinFsp hands over the name of an open file in upper case
+    /// (the bridge returns no normalized name). An undo record made from such
+    /// a name would restore `ReadMe.md` as `README.MD`.
+    fn spelled(&self, relative: &str) -> Result<String> {
+        let live = self.manifest.live();
+        let mut existing = live.to_path_buf();
+        existing.extend(Path::new(relative.trim_start_matches(['/', '\\'])).components());
+        let mut missing = Vec::new();
+        while existing != live {
+            match fs::symlink_metadata(&existing) {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(name) = existing.file_name() else {
+                        break;
+                    };
+                    missing.push(name.to_owned());
+                    existing.pop();
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let actual = existing.canonicalize()?;
+        let mut actual = actual
+            .strip_prefix(live)
+            .map_err(|_| Error::Backend("path escaped backing project".into()))?
+            .to_path_buf();
+        actual.extend(missing.into_iter().rev());
+        actual
+            .into_os_string()
+            .into_string()
+            .map_err(|_| Error::Unsupported("non-Unicode path".into()))
+    }
+
+    /// Whether an undo step finds nothing at `path` to act on and may leave
+    /// it out. Only a through session shares its tree with the host, which
+    /// can delete, or move away, an object the session changed. The bytes
+    /// and metadata recorded for that object cannot bring it back, and a
+    /// step that fails here fails again on every later abort and stop: the
+    /// session could not be ended and its project could not start another.
+    /// A private tree has no other writer, so there the absence stays an
+    /// error.
+    fn removed_by_host(&self, path: &Path) -> Result<bool> {
+        if self.manifest.fs_mode == FilesystemMode::CbcowPrivate {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn snapshot(&self, path: &Path, id: u64, suffix: &str) -> Result<(Snapshot, u64)> {
         let m = match fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -676,6 +731,17 @@ impl Engine {
             }
             return Err(Error::Backend("cannot mutate the view root".into()));
         }
+        // A delete or a rename names its object the way the caller, or WinFsp,
+        // spelled it; the undo record must hold the name the object has. A
+        // create is spelled by its caller too: the new name is the caller's
+        // to choose, the directories above it have their own.
+        let spelled;
+        let relative = if op == CREATE || op == DELETE || op == RENAME {
+            spelled = self.spelled(relative)?;
+            spelled.as_str()
+        } else {
+            relative
+        };
         let id = self.manifest.next_id;
         self.manifest.next_id += 1;
         let mut touched = vec![relative.into()];
@@ -758,6 +824,17 @@ impl Engine {
             }
             RENAME => {
                 let target = self.path(second, true)?;
+                // Another name of the object itself: an 8.3 alias, a hard
+                // link, a spelling the bridge's comparison does not fold.
+                // The undo would take the object for the file it replaced.
+                if target.exists() && identity(&target)? == identity(&path)? {
+                    return Err(Error::Unsupported(
+                        "renaming an object to another name of itself".into(),
+                    ));
+                }
+                // A replaced file is restored under the name it had.
+                let second = self.spelled(second)?;
+                let second = second.as_str();
                 if path.is_dir() {
                     for entry in walkdir::WalkDir::new(&path) {
                         let entry = entry.map_err(|e| Error::Backend(e.to_string()))?;
@@ -781,7 +858,6 @@ impl Engine {
                     Undo::Rename {
                         old: relative.into(),
                         new: second.into(),
-                        identity: identity(&path)?,
                         replaced,
                         source_metadata: Some(Metadata::read(&path)?),
                     },
@@ -967,7 +1043,11 @@ impl Engine {
             Undo::Remove { path } => remove(&root.join(path)),
             Undo::Restore { path, snapshot } => self.restore_snapshot(snapshot, &root.join(path)),
             Undo::Metadata { path, metadata } => {
-                metadata.restore_durable(&root.join(path), self.manifest.durable())
+                let target = root.join(path);
+                if self.removed_by_host(&target)? {
+                    return Ok(());
+                }
+                metadata.restore_durable(&target, self.manifest.durable())
             }
             Undo::Range {
                 path,
@@ -976,6 +1056,9 @@ impl Engine {
                 segments,
             } => {
                 let target = root.join(path);
+                if self.removed_by_host(&target)? {
+                    return Ok(());
+                }
                 // Undo owns this temporary attribute change, including a failed
                 // write whose original file was already READONLY, and a file
                 // created READONLY and written through its creating handle
@@ -1017,20 +1100,16 @@ impl Engine {
             Undo::Rename {
                 old,
                 new,
-                identity: expected,
                 replaced,
                 source_metadata,
             } => {
                 let (old, new) = (root.join(old), root.join(new));
-                // Scratch objects have new file IDs; live recovery uses stable IDs for idempotence.
-                let live = root == self.manifest.live();
-                // Undoing a later delete reconstructs the renamed object with a
-                // new NTFS ID. Private LIVE has no external writers: absence of
-                // old still proves that this move-back has not happened yet.
-                let private = self.manifest.fs_mode == FilesystemMode::CbcowPrivate;
-                let move_back = new.exists()
-                    && (!live || identity(&new)? == *expected || (private && !old.exists()));
-                if move_back {
+                // The two names decide, as in the Linux engine. Every later
+                // record is undone before this one, which leaves `old` absent
+                // from the rename until the move-back. A record that was cut
+                // short between READY and APPLIED has `old` in place when the
+                // rename did not run and absent when it did.
+                if new.exists() && !old.exists() {
                     let handle = if self.manifest.durable() {
                         // Recovery owns this metadata change; source_metadata in
                         // READY makes a crash during READONLY clearing repeatable.
@@ -1053,9 +1132,6 @@ impl Engine {
                     } else {
                         None
                     };
-                    if old.exists() {
-                        remove(&old)?;
-                    }
                     fs::create_dir_all(old.parent().unwrap())?;
                     fs::rename(&new, &old)?;
                     if let Some(metadata) = source_metadata {
@@ -1064,13 +1140,15 @@ impl Engine {
                     if let Some(handle) = handle {
                         durability::flush(&handle)?;
                     }
-                } else if live && identity(&old)? != *expected && !private {
-                    return Err(Error::Backend(
-                        "rename undo identity no longer matches".into(),
-                    ));
                 }
-                if let Some(metadata) = source_metadata {
-                    metadata.restore_durable(&old, self.manifest.durable())?;
+                // Not moving back means `old` is in place already: this undo is
+                // being repeated after a crash, or the rename never ran. With
+                // the object at neither name, the host has removed it: what it
+                // replaced is still put back.
+                if !self.removed_by_host(&old)? {
+                    if let Some(metadata) = source_metadata {
+                        metadata.restore_durable(&old, self.manifest.durable())?;
+                    }
                 }
                 self.restore_snapshot(replaced, &new)
             }
@@ -1335,6 +1413,14 @@ impl Engine {
                         .iter()
                         .any(|parent| parent != path && Path::new(path).starts_with(parent))
                     {
+                        // The directory a touched path lies in is not a change.
+                        // Without it in both trees, a deleted file would report
+                        // its directory as deleted too.
+                        if let Some(parent) = Path::new(path).parent() {
+                            if self.manifest.live().join(parent).is_dir() {
+                                fs::create_dir_all(root.join(parent))?;
+                            }
+                        }
                         copy_tree(&self.manifest.live().join(path), &root.join(path))?;
                     }
                 }
@@ -1344,9 +1430,13 @@ impl Engine {
                     self.undo_at(&record.undo, root)?;
                 }
             }
+            // Only a metadata change made between the two cursors can differ
+            // between the trees; the times of a directory that each tree
+            // creates for itself always do.
             let metadata_paths: BTreeSet<_> = self
                 .records
                 .iter()
+                .filter(|r| r.id > min)
                 .filter_map(|r| match &r.undo {
                     Undo::Metadata { path, .. } => Some(path.replace('/', "\\").to_lowercase()),
                     _ => None,
