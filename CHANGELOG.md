@@ -9,6 +9,8 @@ Unreleased section below into the new version's section.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-16
+
 ### Fixed
 
 - Build Linux x64 and arm64 prebuilds on Ubuntu 22.04 (glibc 2.35) instead of
