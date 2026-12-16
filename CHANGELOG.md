@@ -9,6 +9,12 @@ Unreleased section below into the new version's section.
 
 ## [Unreleased]
 
+### Fixed
+
+- Build Linux x64 and arm64 prebuilds on Ubuntu 22.04 (glibc 2.35) instead of
+  Ubuntu 24.04 (glibc 2.39) so the native addon and binary run on Ubuntu 22.04
+  LTS and other glibc 2.35+ systems.
+
 ## [0.5.0] - 2026-11-21
 
 ### Added
