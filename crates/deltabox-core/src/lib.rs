@@ -25,8 +25,6 @@ pub mod fence;
 pub mod coordinator;
 #[cfg(windows)]
 pub mod windows_cbcow;
-#[cfg(not(windows))]
-pub mod durable;
 pub mod error;
 pub mod journal;
 #[cfg(target_os = "macos")]
@@ -38,14 +36,10 @@ pub(crate) mod owner;
 pub mod pathmap;
 pub mod policy;
 pub mod prepared_exec;
-#[cfg(target_os = "linux")]
-mod private_publish;
 #[cfg(not(windows))]
 pub(crate) mod locks;
 #[cfg(not(windows))]
 pub(crate) mod project_lease;
-#[cfg(not(windows))]
-pub(crate) mod publog;
 pub mod protocol;
 #[cfg(not(windows))]
 pub(crate) mod test_hooks;

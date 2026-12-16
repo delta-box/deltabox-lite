@@ -333,23 +333,6 @@ pub struct NativeDiffResult {
 }
 
 #[napi(object)]
-pub struct NativeSyncConflict {
-    pub path: String,
-    #[napi(js_name = "host_kind")]
-    pub host_kind: String,
-    pub theirs: Option<String>,
-}
-
-#[napi(object)]
-pub struct NativeSyncResult {
-    #[napi(js_name = "folded_publications")]
-    pub folded_publications: f64,
-    #[napi(js_name = "stale_paths")]
-    pub stale_paths: Vec<String>,
-    pub conflicts: Vec<NativeSyncConflict>,
-}
-
-#[napi(object)]
 pub struct NativeCommitResult {
     #[napi(js_name = "checkpoint_id")]
     pub checkpoint_id: String,
@@ -860,28 +843,6 @@ impl NativeDeltabox {
     }
 
     #[napi]
-    pub async fn sync(&self, session_id: String) -> napi::Result<NativeSyncResult> {
-        let coordinator = Arc::clone(&self.coordinator);
-        run_blocking(move || {
-            let result = coordinator.sync(&session_id).map_err(native_error)?;
-            Ok(NativeSyncResult {
-                folded_publications: result.folded_publications as f64,
-                stale_paths: result.stale_paths,
-                conflicts: result
-                    .conflicts
-                    .into_iter()
-                    .map(|conflict| NativeSyncConflict {
-                        path: conflict.path,
-                        host_kind: change_kind(conflict.host_kind),
-                        theirs: conflict.theirs,
-                    })
-                    .collect(),
-            })
-        })
-        .await
-    }
-
-    #[napi]
     pub async fn review_commit(&self, session_id: String) -> napi::Result<NativeCommitResult> {
         let coordinator = Arc::clone(&self.coordinator);
         run_blocking(move || {
@@ -940,11 +901,6 @@ fn parse_filesystem_request(
             Some(FilesystemMode::CbcowThrough),
             required.unwrap_or(false),
         )),
-        Some("cbcow-private") => Ok((
-            Some(FilesystemMode::CbcowPrivate),
-            required.unwrap_or(false),
-        )),
-        Some("copy-private") => Ok((Some(FilesystemMode::CopyPrivate), required.unwrap_or(false))),
         Some(value) => Err(napi::Error::from_reason(format!(
             "unsupported filesystem mode {value:?}"
         ))),
@@ -984,8 +940,6 @@ fn resolve_native_options(
     });
     let fs_mode = match options.fs_mode.as_deref().unwrap_or("cbcow-through") {
         "cbcow-through" => FilesystemMode::CbcowThrough,
-        "cbcow-private" => FilesystemMode::CbcowPrivate,
-        "copy-private" => FilesystemMode::CopyPrivate,
         value => {
             return Err(napi::Error::from_reason(format!(
                 "unsupported native fsMode {value:?}"
@@ -1034,13 +988,8 @@ fn parse_nonnegative_integer(name: &str, value: Option<f64>) -> napi::Result<Opt
         .transpose()
 }
 
-fn filesystem_mode(value: FilesystemMode) -> String {
-    match value {
-        FilesystemMode::CbcowThrough => "cbcow-through",
-        FilesystemMode::CbcowPrivate => "cbcow-private",
-        FilesystemMode::CopyPrivate => "copy-private",
-    }
-    .into()
+fn filesystem_mode(_value: FilesystemMode) -> String {
+    "cbcow-through".into()
 }
 
 /// Project one core session record onto the addon's shape.
@@ -1207,14 +1156,12 @@ mod tests {
     }
 
     #[test]
-    fn native_options_accept_the_private_modes_and_the_ambient_sandbox() {
-        for fs_mode in ["cbcow-through", "cbcow-private", "copy-private"] {
-            let resolved = resolve_native_options(Some(options(Some(fs_mode), Some("none"))))
-                .unwrap();
-            assert_eq!(resolved.isolation, NativeIsolation::None);
-            assert_eq!(resolved.state_dir, Some(PathBuf::from("/state")));
-            assert_eq!(resolved.runtime_dir, Some(PathBuf::from("/runtime")));
-        }
+    fn native_options_accept_cbcow_through_and_the_ambient_sandbox() {
+        let resolved =
+            resolve_native_options(Some(options(Some("cbcow-through"), Some("none")))).unwrap();
+        assert_eq!(resolved.isolation, NativeIsolation::None);
+        assert_eq!(resolved.state_dir, Some(PathBuf::from("/state")));
+        assert_eq!(resolved.runtime_dir, Some(PathBuf::from("/runtime")));
     }
 
     #[test]
@@ -1275,7 +1222,7 @@ mod tests {
             Some(NativeDeltaboxOptions {
                 state_dir: Some(directory.path().join("state").to_string_lossy().into_owned()),
                 runtime_dir: Some(directory.path().join("runtime").to_string_lossy().into_owned()),
-                fs_mode: Some("copy-private".into()),
+                fs_mode: Some("cbcow-through".into()),
                 isolation: Some("none".into()),
             }),
         )
@@ -1283,7 +1230,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let session = native
-                .start_session(None, None, None, Some("copy-private".into()), Some(true))
+                .start_session(None, None, None, Some("cbcow-through".into()), Some(true))
                 .await
                 .unwrap();
             let canceller = {

@@ -67,6 +67,7 @@ struct FastSession {
     review: Option<ActiveReview>,
     journal: Journal,
     shell: Option<crate::trusted::PersistentBash>,
+    sandboxed_shell: Option<crate::backend::macos_seatbelt::PersistentSandboxedBash>,
 }
 
 enum EventTracker {
@@ -118,13 +119,7 @@ impl Manager {
     ) -> Result<SessionInfo> {
         crate::capabilities::PlatformCapabilities::current(mode, self.execution_mode)
             .check_start(durability, group_commit_ms)?;
-        let mode = match mode {
-            FilesystemMode::CbcowThrough => Mode::Through,
-            FilesystemMode::CbcowPrivate => Mode::Private,
-            FilesystemMode::CopyPrivate => {
-                return Err(Error::Backend("invalid macOS CB-CoW mode".into()))
-            }
-        };
+        let mode = Mode::Through;
         // Policy resolution reads only per-request inputs; keeping it outside
         // the admission lock keeps policy IO out of the project-wide window.
         let policy_path = resolve_policy(&self.project, policy_path)?;
@@ -220,10 +215,6 @@ impl Manager {
                 uuid.clone(),
             )?;
             state.set_event_boundary(current_event_id(), uuid)?;
-            fs::write(
-                store.join("publog.seq"),
-                format!("{}\n", crate::publog::head_seq(&self.project)?),
-            )?;
             drop(publish);
             self.prepare_events(&mut state, true)?;
 
@@ -242,7 +233,7 @@ impl Manager {
                 filesystem: filesystem.clone(),
             };
             self.save_meta(&meta)?;
-            if self.embedded_fast && self.execution_mode == CommandExecutionMode::Trusted {
+            if self.embedded_fast {
                 let mut journal = Journal::open(&store.join("journal.jsonl"))?;
                 append_journal(
                     &mut journal,
@@ -264,6 +255,7 @@ impl Manager {
                             review: None,
                             journal,
                             shell: None,
+                            sandboxed_shell: None,
                         })),
                     );
             } else {
@@ -492,7 +484,7 @@ impl Manager {
             ..
         } = params.clone();
         if let Some(fast) = self.fast_session(&session_id) {
-            return self.exec_fast(fast, session_id, argv, cwd, env, label);
+            return self.exec_fast(fast, params);
         }
         let _lock = self.exec_lock(&session_id)?;
         let meta = self.running_meta(&session_id)?;
@@ -522,11 +514,6 @@ impl Manager {
             }
             CommandExecutionMode::Sandboxed => {
                 let prepared = prepare(&self.policy(&meta)?)?;
-                // Through mode tracks writes in the real project; only private
-                // workspaces must keep commands away from the backing tree.
-                if state.status().mode == Mode::Private {
-                    prepared.ensure_backing_project_is_deniable(&state.live(), &self.project)?;
-                }
                 let mut policy = prepared.policy;
                 let endpoint = command_endpoint(&record);
                 if !policy
@@ -684,81 +671,6 @@ impl Manager {
         )
     }
 
-    pub fn sync(&self, session_id: &str) -> Result<crate::protocol::SyncResult> {
-        let _lock = self.lock(session_id)?;
-        self.running_meta(session_id)?;
-        let record = self.record(session_id)?;
-        let mut state = self.open_state(&record)?;
-        let empty = crate::protocol::SyncResult {
-            folded_publications: 0,
-            stale_paths: Vec::new(),
-            conflicts: Vec::new(),
-        };
-        if state.status().mode != Mode::Private {
-            // Through mode has no private baseline: its view is the host.
-            // docs/protocol.md declares sync cbcow-private only, so reject
-            // loudly instead of masking misdirected client calls.
-            return Err(Error::Unsupported(
-                "session.sync requires a cbcow-private session".into(),
-            ));
-        }
-        let _publish =
-            Lock::acquire(&crate::state_layout::publish_lock_path(&self.project)?)?;
-        let seen = fs::read_to_string(self.store(session_id).join("publog.seq"))
-            .ok()
-            .and_then(|raw| raw.trim().parse().ok())
-            .unwrap_or(0);
-        let entries = crate::publog::entries_since(&self.project, seen)?;
-        if entries.is_empty() {
-            return Ok(empty);
-        }
-        let mine = state.pending_set();
-        let mut latest: std::collections::BTreeMap<String, crate::publog::PublogChange> =
-            std::collections::BTreeMap::new();
-        for entry in &entries {
-            for change in &entry.changes {
-                latest.insert(change.path.clone(), change.clone());
-            }
-        }
-        let mut stale_paths = Vec::new();
-        let mut conflicts = Vec::new();
-        let stream = self.prepare_events(&mut state, true)?;
-        for (path, change) in &latest {
-            if !mine.contains(path) {
-                stale_paths.push(path.clone());
-                continue;
-            }
-            let host_path = self.project.join(path);
-            let theirs = if host_path.is_file() {
-                let theirs_rel = format!("{path}{}", crate::publog::THEIRS_DRAFT_SUFFIX);
-                let target = state.live().join(&theirs_rel);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(target, fs::read(&host_path)?)?;
-                Some(theirs_rel)
-            } else {
-                None
-            };
-            conflicts.push(crate::protocol::SyncConflict {
-                path: path.clone(),
-                host_kind: change.kind,
-                theirs,
-            });
-        }
-        self.finish_events(&mut state, &stream, true)?;
-        let head = crate::publog::head_seq(&self.project)?;
-        fs::write(
-            self.store(session_id).join("publog.seq"),
-            format!("{head}\n"),
-        )?;
-        Ok(crate::protocol::SyncResult {
-            folded_publications: entries.len() as u64,
-            stale_paths,
-            conflicts,
-        })
-    }
-
     /// Register exact paths already written through the trusted mountpoint.
     pub fn record_file_changes(&self, session_id: &str, paths: &[PathBuf]) -> Result<()> {
         let fast = self.fast_session(session_id).ok_or_else(|| {
@@ -878,63 +790,15 @@ impl Manager {
         let target = parse_checkpoint(params.checkpoint.as_deref())?;
         let tracker = self.prepare_events(&mut state, true)?;
         self.enforce_storage_limit(&meta, &state)?;
-        let (seen, folded) = self.publog_cursor(&params.session_id)?;
-        let endorsed_until = endorsement_bound(&params, seen);
-        let result = state.commit(target, endorsed_until)?;
+        let (id, applied) = state.commit(target)?;
         self.finish_events(&mut state, &tracker, false)?;
-        let (id, published) = result;
-        let applied = published.len();
-        self.record_publication(&params.session_id, &published)?;
         self.save_review(&params.session_id, None)?;
         self.append(&record, &params.session_id, JournalKind::Commit, None)?;
         Ok(CommitResult {
             checkpoint_id: id.to_string(),
             applied,
-            folded_publications: (folded > 0).then_some(folded),
+            folded_publications: None,
         })
-    }
-
-    /// The session's publog cursor (`seen`) and how many sibling publications
-    /// landed after it. Read under the publish lock so the count is exact.
-    fn publog_cursor(&self, session_id: &str) -> Result<(u64, u64)> {
-        let seen = fs::read_to_string(self.store(session_id).join("publog.seq"))
-            .ok()
-            .and_then(|raw| raw.trim().parse().ok())
-            .unwrap_or(0);
-        let folded = crate::publog::entries_since(&self.project, seen)?.len() as u64;
-        Ok((seen, folded))
-    }
-
-    /// Append this commit's publication to the shared publog and advance the
-    /// session's cursor past it. Must run under the publish lock, after the
-    /// host already carries the published files (their digests are sampled
-    /// from the host). A commit that published nothing leaves the log alone.
-    fn record_publication(
-        &self,
-        session_id: &str,
-        published: &[crate::publog::PublogChange],
-    ) -> Result<()> {
-        if published.is_empty() {
-            return Ok(());
-        }
-        let mut digests = std::collections::BTreeMap::new();
-        for change in published {
-            if change.kind == crate::changeset::ChangeKind::Deleted {
-                continue;
-            }
-            let host_path = self.project.join(&change.path);
-            if host_path.is_file() {
-                if let Some(digest) = crate::publog::file_digest_capped(&host_path)? {
-                    digests.insert(change.path.clone(), digest);
-                }
-            }
-        }
-        let seq = crate::publog::append(&self.project, session_id, published, digests)?;
-        fs::write(
-            self.store(session_id).join("publog.seq"),
-            format!("{seq}\n"),
-        )?;
-        Ok(())
     }
 
     pub fn abort(&self, params: AbortParams) -> Result<AbortResult> {
@@ -1188,44 +1052,136 @@ impl Manager {
     fn exec_fast(
         &self,
         fast: Arc<Mutex<FastSession>>,
-        session_id: String,
-        argv: Vec<String>,
-        cwd: Option<PathBuf>,
-        env: Option<Vec<(String, String)>>,
-        label: Option<String>,
+        params: ExecParams,
     ) -> Result<ExecResult> {
         let mut session = fast.lock().expect("embedded session poisoned");
         self.require_fast_running(&session)?;
+        let ExecParams {
+            session_id,
+            argv,
+            cwd,
+            env,
+            label,
+            execution_profile,
+            network_allow,
+            fs_read_allow,
+            fs_write_allow,
+        } = params;
+        let grants = ExecGrants {
+            execution_profile,
+            network_allow: &network_allow,
+            fs_read_allow: &fs_read_allow,
+            fs_write_allow: &fs_write_allow,
+        };
         let live = session.state.live();
-        let mapper = PathMapper::new(&self.project, &live);
-        let result = crate::trusted::exec_reusing_bash(
-            &mut session.shell,
-            ExecRequest {
-                argv: argv
-                    .into_iter()
-                    .map(|value| mapper.map_arg(&value))
-                    .collect(),
-                cwd: Some(
-                    cwd.as_deref()
-                        .map(|path| mapper.map_path(path))
-                        .unwrap_or(live),
-                ),
-                env: env
-                    .map(|values| {
-                        values
+        let result = match self.execution_mode {
+            CommandExecutionMode::Trusted => {
+                let mapper = PathMapper::new(&self.project, &live);
+                crate::trusted::exec_reusing_bash(
+                    &mut session.shell,
+                    ExecRequest {
+                        argv: argv
                             .into_iter()
-                            .map(|(key, value)| {
-                                mapper.map_env(&key, &value).map(|value| (key, value))
+                            .map(|value| mapper.map_arg(&value))
+                            .collect(),
+                        cwd: Some(
+                            cwd.as_deref()
+                                .map(|path| mapper.map_path(path))
+                                .unwrap_or(live),
+                        ),
+                        env: env
+                            .map(|values| {
+                                values
+                                    .into_iter()
+                                    .map(|(key, value)| {
+                                        mapper.map_env(&key, &value).map(|value| (key, value))
+                                    })
+                                    .collect::<Result<Vec<_>>>()
                             })
-                            .collect::<Result<Vec<_>>>()
-                    })
-                    .transpose()?,
-            },
-        );
+                            .transpose()?,
+                    },
+                )
+            }
+            CommandExecutionMode::Sandboxed => {
+                let prepared = PreparedExec::build(&session.policy, grants)?;
+                let mut policy = prepared.policy;
+                let endpoint = command_endpoint(&session.record);
+                if !policy
+                    .filesystem
+                    .deny
+                    .iter()
+                    .any(|value| value == ".deltabox/")
+                {
+                    policy.filesystem.deny.push(".deltabox/".into());
+                }
+                let spec = SessionSpec {
+                    project: live.clone(),
+                    host_project: Some(self.project.clone()),
+                    store_dir: session.record.state_root.join("runtime"),
+                    policy,
+                    resolved_deny_paths: Some(vec![
+                        self.root.clone(),
+                        session.record.state_root.clone(),
+                        endpoint
+                            .socket
+                            .parent()
+                            .expect("command runtime directory")
+                            .into(),
+                        session.state.event_socket(),
+                    ]),
+                };
+                let has_widening_grants = grants.execution_profile
+                    != crate::protocol::ExecutionProfile::WorkspaceWrite
+                    || !grants.network_allow.is_empty()
+                    || !grants.fs_read_allow.is_empty()
+                    || !grants.fs_write_allow.is_empty();
+                let candidate_req = ExecRequest {
+                    argv: argv.clone(),
+                    cwd: Some(cwd.clone().unwrap_or_else(|| live.clone())),
+                    env: env.clone(),
+                };
+                let can_use_persistent = !has_widening_grants
+                    && !session.policy.network.allow_approval
+                    && crate::trusted::PersistentBash::supports(&candidate_req);
+                if can_use_persistent {
+                    if session.sandboxed_shell.is_none() {
+                        session.sandboxed_shell = Some(
+                            crate::backend::macos_seatbelt::PersistentSandboxedBash::start(&spec)?,
+                        );
+                    }
+                    let shell = session
+                        .sandboxed_shell
+                        .as_mut()
+                        .expect("sandboxed shell initialized");
+                    match shell.exec(candidate_req) {
+                        Ok(result) => Ok(result),
+                        Err(error) => {
+                            // Drop a potentially wedged or cancelled shell so the
+                            // next command starts cleanly.
+                            session.sandboxed_shell = None;
+                            Err(error)
+                        }
+                    }
+                } else {
+                    let request = ExecRequest {
+                        argv,
+                        cwd,
+                        env: command_executor::capture_environment(env),
+                    };
+                    crate::backend::run_once(
+                        crate::backend::macos_seatbelt::SeatbeltBackend::new_direct(),
+                        &session_id,
+                        &spec,
+                        request,
+                        fence_record(&session.record),
+                    )
+                }
+            }
+        };
         // The helper's boundary request performs FSEventStreamFlushSync. Since
         // the child has already exited, one post-command boundary captures all
         // of its mutations without creating a marker file or a second roundtrip.
-        let tracked = self.prepare_events(&mut session.state, false).map(|_| ());
+        let tracked = self.prepare_events(&mut session.state, true).map(|_| ());
         let result = result?;
         tracked?;
         self.enforce_fast_storage_limit(&session)?;
@@ -1290,18 +1246,14 @@ impl Manager {
             Lock::acquire(&crate::state_layout::publish_lock_path(&self.project)?)?;
         crate::test_hooks::maybe_pause("publish_lock_held");
         let target = parse_checkpoint(params.checkpoint.as_deref())?;
-        let (seen, folded) = self.publog_cursor(&params.session_id)?;
-        let endorsed_until = endorsement_bound(&params, seen);
-        let (id, published) = session.state.commit(target, endorsed_until)?;
-        let applied = published.len();
-        self.record_publication(&params.session_id, &published)?;
+        let (id, applied) = session.state.commit(target)?;
         session.review = None;
         self.save_review(&params.session_id, None)?;
         session.append(&params.session_id, JournalKind::Commit, None)?;
         Ok(CommitResult {
             checkpoint_id: id.to_string(),
             applied,
-            folded_publications: (folded > 0).then_some(folded),
+            folded_publications: None,
         })
     }
 
@@ -1341,11 +1293,7 @@ impl Manager {
         }
         let stream = EventStream::start(std::slice::from_ref(&live), since)?;
         let mut batch = stream.history(EVENT_TIMEOUT)?;
-        if strict || complete {
-            batch.merge(stream.barrier(&live.join(".deltabox/native-barrier"), EVENT_TIMEOUT)?);
-        } else {
-            batch.merge(stream.flush());
-        }
+        batch.merge(stream.barrier(&live.join(".deltabox/native-barrier"), EVENT_TIMEOUT)?);
         if uuid != status.device_uuid {
             batch.must_scan = true;
         }
@@ -1666,18 +1614,12 @@ fn probe_clonefile(project_state: &Path, state_root: &Path, session_id: &str) ->
     Ok(())
 }
 
-fn mode_for_lease(mode: Mode) -> crate::protocol::FilesystemMode {
-    match mode {
-        Mode::Through => crate::protocol::FilesystemMode::CbcowThrough,
-        Mode::Private => crate::protocol::FilesystemMode::CbcowPrivate,
-    }
+fn mode_for_lease(_mode: Mode) -> crate::protocol::FilesystemMode {
+    crate::protocol::FilesystemMode::CbcowThrough
 }
 
-fn filesystem_info(mode: Mode, state: &State, durability: DurabilityMode) -> FilesystemInfo {
-    let mut info = FilesystemInfo::macos_native(match mode {
-        Mode::Through => FilesystemMode::CbcowThrough,
-        Mode::Private => FilesystemMode::CbcowPrivate,
-    });
+fn filesystem_info(_mode: Mode, state: &State, durability: DurabilityMode) -> FilesystemInfo {
+    let mut info = FilesystemInfo::macos_native(FilesystemMode::CbcowThrough);
     info.tainted = state.status().tainted;
     info.mountpoint = Some(state.live());
     info.with_durability(durability, None)
@@ -1728,20 +1670,6 @@ fn info_from_stopped(meta: SessionMeta) -> SessionInfo {
         checkpoint_count: 0,
         pending_changes: 0,
         filesystem: meta.filesystem,
-    }
-}
-
-/// The endorsement bound is normally the session's own publog cursor: only
-/// publications it has acknowledged may move the baseline, so
-/// first-committer-wins holds. The pre-declared `ours` policy waives that
-/// acknowledgement inside the same lock window — every digest-endorsed sibling
-/// publication is accepted and overridden, while stranger changes keep
-/// failing closed.
-fn endorsement_bound(params: &CommitParams, seen: u64) -> u64 {
-    if params.ours {
-        u64::MAX
-    } else {
-        seen
     }
 }
 
@@ -1815,4 +1743,98 @@ fn write_file(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
         File::open(path.parent().expect("written path has parent"))?.sync_all()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ExecutionProfile;
+
+    #[test]
+    fn embedded_sandboxed_session_reuses_confined_persistent_bash() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(project.join("tracked.txt"), "v1\n").unwrap();
+        fs::write(project.join(".env"), "SECRET=top-secret\n").unwrap();
+        let outside_file = outside.join("forbidden.txt");
+
+        let manager = Manager::new_with_execution_mode(
+            &project,
+            std::env::current_exe().unwrap(),
+            CommandExecutionMode::Sandboxed,
+            Some(dir.path().join("state")),
+            true,
+        )
+        .unwrap();
+        let session = manager
+            .start(None, FilesystemMode::CbcowThrough, DurabilityMode::Fast, None)
+            .unwrap();
+
+        let run = |cmd: &str| {
+            manager
+                .exec(ExecParams {
+                    session_id: session.session_id.clone(),
+                    argv: vec!["bash".into(), "-c".into(), cmd.into()],
+                    cwd: None,
+                    env: None,
+                    label: None,
+                    execution_profile: ExecutionProfile::WorkspaceWrite,
+                    network_allow: Vec::new(),
+                    fs_read_allow: Vec::new(),
+                    fs_write_allow: Vec::new(),
+                })
+                .unwrap()
+        };
+
+        // 1. Two sequential commands share the same persistent sandboxed bash parent.
+        let first = run("echo $$");
+        let second = run("echo $$");
+        assert_eq!(first.exit_code, Some(0), "stderr={}", first.stderr);
+        assert_eq!(second.exit_code, Some(0), "stderr={}", second.stderr);
+        assert_eq!(
+            first.stdout.trim(),
+            second.stdout.trim(),
+            "persistent sandboxed bash should reuse the same shell process"
+        );
+
+        // 2. Seatbelt blocks reading .env and writing outside the workspace.
+        let env_read = run("cat .env");
+        assert_ne!(env_read.exit_code, Some(0), "reading .env must be denied");
+        assert!(!env_read.stdout.contains("top-secret"));
+
+        let outside_write = run(&format!("echo nope > '{}'", outside_file.display()));
+        assert_ne!(
+            outside_write.exit_code,
+            Some(0),
+            "writing outside project must be denied"
+        );
+        assert!(!outside_file.exists());
+
+        // 3. Project writes succeed, are tracked in diff, and revert cleanly on abort.
+        let project_write = run("echo v2 > tracked.txt");
+        assert_eq!(project_write.exit_code, Some(0), "stderr={}", project_write.stderr);
+        assert_eq!(fs::read_to_string(project.join("tracked.txt")).unwrap(), "v2\n");
+
+        let diff = manager
+            .diff(DiffParams {
+                session_id: session.session_id.clone(),
+                from: None,
+                to: None,
+            })
+            .unwrap();
+        assert_eq!(diff.pending_changes, 1);
+
+        manager
+            .abort(AbortParams {
+                session_id: session.session_id.clone(),
+                checkpoint: None,
+            })
+            .unwrap();
+        assert_eq!(fs::read_to_string(project.join("tracked.txt")).unwrap(), "v1\n");
+
+        manager.stop(&session.session_id).unwrap();
+    }
 }

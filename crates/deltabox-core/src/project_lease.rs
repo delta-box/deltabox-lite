@@ -86,21 +86,14 @@ pub(crate) fn acquire(
     if let Some(held) = exclusive {
         return Err(refuse(held));
     }
-    match mode {
-        FilesystemMode::CbcowThrough => {
-            // Prefer naming a live holder: an orphan is only actionable once
-            // nothing live stands in the way.
-            held_shared.sort_by_key(|(_, state)| *state == Holder::Orphaned);
-            if let Some(held) = held_shared.into_iter().next() {
-                return Err(refuse(held));
-            }
-            fs::write(leases.join("exclusive"), format!("{session_id}\n"))?;
-        }
-        FilesystemMode::CbcowPrivate => {
-            fs::write(shared.join(session_id), format!("{session_id}\n"))?;
-        }
-        FilesystemMode::CopyPrivate => {}
+    let _ = mode;
+    // Prefer naming a live holder: an orphan is only actionable once
+    // nothing live stands in the way.
+    held_shared.sort_by_key(|(_, state)| *state == Holder::Orphaned);
+    if let Some(held) = held_shared.into_iter().next() {
+        return Err(refuse(held));
     }
+    fs::write(leases.join("exclusive"), format!("{session_id}\n"))?;
     Ok(())
 }
 
@@ -138,10 +131,8 @@ mod tests {
         let states = HashMap::from([("old", Holder::Orphaned)]);
         admit(dir.path(), FilesystemMode::CbcowThrough, "old", &HashMap::new()).unwrap();
 
-        for mode in [FilesystemMode::CbcowThrough, FilesystemMode::CbcowPrivate] {
-            let error = admit(dir.path(), mode, "new", &states).unwrap_err();
-            assert!(matches!(&error, Error::SessionOrphaned(id) if id == "old"), "{error}");
-        }
+        let error = admit(dir.path(), FilesystemMode::CbcowThrough, "new", &states).unwrap_err();
+        assert!(matches!(&error, Error::SessionOrphaned(id) if id == "old"), "{error}");
         // Still recorded, so the adopter's later stop releases it.
         assert_eq!(fs::read_to_string(dir.path().join("exclusive")).unwrap(), "old\n");
     }
@@ -152,20 +143,6 @@ mod tests {
         admit(dir.path(), FilesystemMode::CbcowThrough, "old", &HashMap::new()).unwrap();
         admit(dir.path(), FilesystemMode::CbcowThrough, "new", &HashMap::new()).unwrap();
         assert_eq!(fs::read_to_string(dir.path().join("exclusive")).unwrap(), "new\n");
-    }
-
-    #[test]
-    fn through_start_names_a_live_shared_holder_before_an_orphan() {
-        let dir = tempfile::tempdir().unwrap();
-        let none = HashMap::new();
-        admit(dir.path(), FilesystemMode::CbcowPrivate, "orphan", &none).unwrap();
-        admit(dir.path(), FilesystemMode::CbcowPrivate, "live", &none).unwrap();
-        let states = HashMap::from([("orphan", Holder::Orphaned), ("live", Holder::Live)]);
-        let error = admit(dir.path(), FilesystemMode::CbcowThrough, "new", &states).unwrap_err();
-        assert!(matches!(&error, Error::SessionBusy(id) if id == "live"), "{error}");
-
-        // An orphaned private sibling does not block another private session.
-        admit(dir.path(), FilesystemMode::CbcowPrivate, "new", &states).unwrap();
     }
 
     #[test]

@@ -89,7 +89,6 @@ impl Server {
             Method::DiffList(p) => serde_json::to_value(self.manager.diff(p)?)?,
             Method::ChangesCommit(p) => serde_json::to_value(self.manager.commit(p)?)?,
             Method::ChangesAbort(p) => serde_json::to_value(self.manager.abort(p)?)?,
-            Method::SessionSync(p) => serde_json::to_value(self.manager.sync(&p.session_id)?)?,
             Method::ReviewBegin(p) => serde_json::to_value(self.manager.begin_review(p)?)?,
             Method::ReviewStatus(p) => {
                 serde_json::to_value(self.manager.review_status(&p.session_id)?)?
@@ -145,7 +144,7 @@ mod tests {
             method: Method::SessionStart(SessionStartParams {
                 project: dir.path().to_path_buf(),
                 policy: None,
-                fs_mode: Some(crate::protocol::FilesystemMode::CopyPrivate),
+                fs_mode: Some(crate::protocol::FilesystemMode::CbcowThrough),
                 require_fs_mode: false,
                 durability: crate::protocol::DurabilityMode::Fast,
                 group_commit_ms: None,
@@ -186,7 +185,7 @@ mod tests {
             method: Method::SessionStart(SessionStartParams {
                 project: dir.path().to_path_buf(),
                 policy: None,
-                fs_mode: Some(crate::protocol::FilesystemMode::CopyPrivate),
+                fs_mode: Some(crate::protocol::FilesystemMode::CbcowThrough),
                 require_fs_mode: false,
                 durability: crate::protocol::DurabilityMode::Fast,
                 group_commit_ms: None,
@@ -200,7 +199,7 @@ mod tests {
             id: 2,
             method: Method::FsWrite(FsWriteParams {
                 session_id: sid.clone(),
-                path: dir.path().join("pending.txt"),
+                path: std::path::PathBuf::from("pending.txt"),
                 content_base64: base64::engine::general_purpose::STANDARD.encode("pending"),
             }),
         });
@@ -214,7 +213,7 @@ mod tests {
         });
         assert!(status.error.is_none());
         assert_eq!(status.result.unwrap()["pending_changes"], 1);
-        assert!(!dir.path().join("pending.txt").exists());
+        assert!(dir.path().join("pending.txt").exists());
     }
 
     #[test]
@@ -226,7 +225,7 @@ mod tests {
             method: Method::SessionStart(SessionStartParams {
                 project: dir.path().to_path_buf(),
                 policy: None,
-                fs_mode: Some(crate::protocol::FilesystemMode::CopyPrivate),
+                fs_mode: Some(crate::protocol::FilesystemMode::CbcowThrough),
                 require_fs_mode: false,
                 durability: crate::protocol::DurabilityMode::Fast,
                 group_commit_ms: None,

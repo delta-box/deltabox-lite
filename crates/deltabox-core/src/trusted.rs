@@ -34,15 +34,24 @@ pub(crate) struct PersistentBash {
     child: Child,
     stdin: ChildStdin,
     output: Receiver<OutputChunk>,
+    sync_ambient_env: bool,
     ambient_environment: BTreeMap<String, String>,
 }
 
 impl PersistentBash {
     fn start() -> Result<Self> {
-        let ambient_environment = current_environment();
         let mut command = Command::new("bash");
+        command.args(["--noprofile", "--norc"]);
+        Self::start_with_command(command, true)
+    }
+
+    pub(crate) fn start_with_command(mut command: Command, sync_ambient_env: bool) -> Result<Self> {
+        let ambient_environment = if sync_ambient_env {
+            current_environment()
+        } else {
+            BTreeMap::new()
+        };
         command
-            .args(["--noprofile", "--norc"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -65,11 +74,12 @@ impl PersistentBash {
             child,
             stdin,
             output,
+            sync_ambient_env,
             ambient_environment,
         })
     }
 
-    fn supports(request: &ExecRequest) -> bool {
+    pub(crate) fn supports(request: &ExecRequest) -> bool {
         request.argv.len() == 3
             && request.argv[1] == "-c"
             && Path::new(&request.argv[0])
@@ -87,7 +97,7 @@ impl PersistentBash {
             && !request.argv[2].contains('\0')
     }
 
-    fn execute(&mut self, request: &ExecRequest) -> Result<ExecResult> {
+    pub(crate) fn execute(&mut self, request: &ExecRequest) -> Result<ExecResult> {
         if !Self::supports(request) {
             return Err(Error::Backend(
                 "persistent bash received an unsupported request".into(),
@@ -101,24 +111,29 @@ impl PersistentBash {
             .as_ref()
             .and_then(|path| path.to_str())
             .expect("supports validated cwd");
-        let ambient_environment = current_environment();
         let mut script = String::new();
-        for key in self
-            .ambient_environment
-            .keys()
-            .filter(|key| valid_environment_name(key) && !ambient_environment.contains_key(*key))
-        {
-            script.push_str("unset -v ");
-            script.push_str(key);
-            script.push('\n');
-        }
-        for (key, value) in &ambient_environment {
-            if valid_environment_name(key) && self.ambient_environment.get(key) != Some(value) {
-                script.push_str("export ");
-                script.push_str(&bash_quote(&format!("{key}={value}")));
+        let next_ambient = if self.sync_ambient_env {
+            let ambient_environment = current_environment();
+            for key in self
+                .ambient_environment
+                .keys()
+                .filter(|key| valid_environment_name(key) && !ambient_environment.contains_key(*key))
+            {
+                script.push_str("unset -v ");
+                script.push_str(key);
                 script.push('\n');
             }
-        }
+            for (key, value) in &ambient_environment {
+                if valid_environment_name(key) && self.ambient_environment.get(key) != Some(value) {
+                    script.push_str("export ");
+                    script.push_str(&bash_quote(&format!("{key}={value}")));
+                    script.push('\n');
+                }
+            }
+            Some(ambient_environment)
+        } else {
+            None
+        };
         script.push_str("(\ncd -- ");
         script.push_str(&bash_quote(cwd));
         script.push_str(" || exit 125\n");
@@ -149,7 +164,9 @@ impl PersistentBash {
             .write_all(script.as_bytes())
             .and_then(|_| self.stdin.flush())
             .map_err(|error| Error::Backend(format!("persistent bash write failed: {error}")))?;
-        self.ambient_environment = ambient_environment;
+        if let Some(ambient_environment) = next_ambient {
+            self.ambient_environment = ambient_environment;
+        }
 
         let mut stdout = MarkerCollector::status(stdout_prefix);
         let mut stderr = MarkerCollector::exact(stderr_marker);

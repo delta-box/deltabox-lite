@@ -35,8 +35,6 @@ pub enum Method {
     ChangesCommit(CommitParams),
     #[serde(rename = "changes.abort")]
     ChangesAbort(AbortParams),
-    #[serde(rename = "session.sync")]
-    SessionSync(SyncParams),
     #[serde(rename = "review.begin")]
     ReviewBegin(ReviewBeginParams),
     #[serde(rename = "review.status")]
@@ -301,10 +299,8 @@ pub struct SessionSummary {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum FilesystemMode {
-    CbcowThrough,
-    CbcowPrivate,
     #[default]
-    CopyPrivate,
+    CbcowThrough,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -348,7 +344,14 @@ pub struct FilesystemInfo {
 
 impl Default for FilesystemInfo {
     fn default() -> Self {
-        Self::copy_private(FilesystemMode::CopyPrivate, None)
+        #[cfg(target_os = "macos")]
+        {
+            Self::macos_native(FilesystemMode::CbcowThrough)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::cbcow_through(PathBuf::new(), 0, 0)
+        }
     }
 }
 
@@ -377,27 +380,6 @@ impl FilesystemInfo {
         None
     }
 
-    pub fn copy_private(requested: FilesystemMode, fallback_reason: Option<String>) -> Self {
-        Self {
-            requested_fs_mode: requested,
-            resolved_fs_mode: FilesystemMode::CopyPrivate,
-            host_visibility: "on-commit".into(),
-            durability: "process-crash".into(),
-            group_commit_ms: None,
-            isolation: "deltabox".into(),
-            isolation_provider: Some(platform_isolation().into()),
-            state_provider: None,
-            fallback_reason,
-            rollback_guarantee: "private-working-tree".into(),
-            tainted: false,
-            mountpoint: None,
-            helper_pid: None,
-            helper_restarts: 0,
-            mount_namespace: false,
-            degraded_protections: Self::linux_degraded(),
-        }
-    }
-
     pub fn cbcow_through(mountpoint: PathBuf, helper_pid: u32, restarts: u64) -> Self {
         Self {
             requested_fs_mode: FilesystemMode::CbcowThrough,
@@ -415,49 +397,22 @@ impl FilesystemInfo {
             helper_pid: Some(helper_pid),
             helper_restarts: restarts,
             mount_namespace: false,
-            degraded_protections: None,
+            degraded_protections: Self::linux_degraded(),
         }
     }
 
-    pub fn cbcow_private(mountpoint: PathBuf, helper_pid: u32, restarts: u64) -> Self {
+    pub fn macos_native(_mode: FilesystemMode) -> Self {
         Self {
-            requested_fs_mode: FilesystemMode::CbcowPrivate,
-            resolved_fs_mode: FilesystemMode::CbcowPrivate,
-            host_visibility: "on-commit".into(),
-            durability: "process-crash".into(),
-            group_commit_ms: None,
-            isolation: "deltabox".into(),
-            isolation_provider: Some(platform_isolation().into()),
-            state_provider: Some("linux-fuse3".into()),
-            fallback_reason: None,
-            rollback_guarantee: "private-live-tree".into(),
-            tainted: false,
-            mountpoint: Some(mountpoint),
-            helper_pid: Some(helper_pid),
-            helper_restarts: restarts,
-            mount_namespace: false,
-            degraded_protections: None,
-        }
-    }
-
-    pub fn macos_native(mode: FilesystemMode) -> Self {
-        let private = mode == FilesystemMode::CbcowPrivate;
-        Self {
-            requested_fs_mode: mode,
-            resolved_fs_mode: mode,
-            host_visibility: if private { "on-commit" } else { "immediate" }.into(),
+            requested_fs_mode: FilesystemMode::CbcowThrough,
+            resolved_fs_mode: FilesystemMode::CbcowThrough,
+            host_visibility: "immediate".into(),
             durability: "process-crash".into(),
             group_commit_ms: None,
             isolation: "deltabox".into(),
             isolation_provider: Some("seatbelt".into()),
             state_provider: Some("macos-apfs-fsevents".into()),
             fallback_reason: None,
-            rollback_guarantee: if private {
-                "private-live-tree"
-            } else {
-                "exclusive-writer-apfs-base"
-            }
-            .into(),
+            rollback_guarantee: "exclusive-writer-apfs-base".into(),
             tainted: false,
             mountpoint: None,
             helper_pid: None,
@@ -541,39 +496,9 @@ pub struct DiffResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncParams {
-    pub session_id: String,
-}
-
-/// One path where this session's pending work collides with a sibling's
-/// publication. `theirs` names the materialized copy of the current host
-/// content inside the session view (absent when the sibling deleted it).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncConflict {
-    pub path: String,
-    pub host_kind: crate::changeset::ChangeKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub theirs: Option<String>,
-}
-
-/// Result of session.sync: the loser's one-command path back into the game.
-/// Baseline advances over sibling publications; contested paths get their
-/// `theirs` material; `stale_paths` are sibling-changed paths this session
-/// never touched (its view of them is outdated but nothing blocks commit).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncResult {
-    pub folded_publications: u64,
-    pub stale_paths: Vec<String>,
-    pub conflicts: Vec<SyncConflict>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitResult {
     pub checkpoint_id: String,
     pub applied: usize,
-    /// How many sibling publications this commit's baseline was fast-forwarded
-    /// over. Non-zero means the host moved legitimately since this session's
-    /// baseline: orchestrators must re-verify (build/test) after integration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folded_publications: Option<u64>,
 }
@@ -672,13 +597,6 @@ mod tests {
         assert_eq!(value["durability"], "process-crash");
         assert_eq!(value["helper_restarts"], 3);
         assert_eq!(value["mount_namespace"], false);
-
-        let private = FilesystemInfo::cbcow_private("/run/private".into(), 43, 1);
-        let value = serde_json::to_value(private).unwrap();
-        assert_eq!(value["requested_fs_mode"], "cbcow-private");
-        assert_eq!(value["resolved_fs_mode"], "cbcow-private");
-        assert_eq!(value["host_visibility"], "on-commit");
-        assert_eq!(value["rollback_guarantee"], "private-live-tree");
     }
 
     #[test]

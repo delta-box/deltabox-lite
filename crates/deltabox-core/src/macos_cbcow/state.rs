@@ -1,5 +1,5 @@
 use crate::changeset::{describe_change, Change, ChangeKind, DEFAULT_TEXT_SIZE_LIMIT};
-use crate::error::{ConflictReport, Error, PathConflict, Result};
+use crate::error::{Error, Result};
 use crate::macos_tree::{
     clone_path, clone_tree, copy_metadata, link_entry, read_acl, remove_cloned_path, remove_path,
     replace_path, restore_times, sync_dir, sync_tree, tracked_xattr, unlock_parent,
@@ -28,7 +28,6 @@ const METADATA_READERS: usize = 4;
 const MANIFEST_FILE: &str = "state.json";
 const TRANSACTION_FILE: &str = "transaction.json";
 const BASE_DIR: &str = "base";
-const LIVE_DIR: &str = "live";
 const CHECKPOINTS_DIR: &str = "checkpoints";
 const INDEXES_DIR: &str = "indexes";
 const TRANSACTIONS_DIR: &str = "transactions";
@@ -37,7 +36,6 @@ const TRANSACTIONS_DIR: &str = "transactions";
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Mode {
     Through,
-    Private,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,18 +152,7 @@ impl State {
         let scanned = materialize(project, &root.join(BASE_DIR), durable)
             .map_err(|error| Error::Backend(format!("create accepted APFS base: {error}")))?;
         maybe_pause("macos_base_materialized");
-        let index = match mode {
-            // The through-mode live tree is the project itself, which
-            // materializing the base has just scanned.
-            Mode::Through => scanned,
-            Mode::Private => {
-                materialize(project, &root.join(LIVE_DIR), durable).map_err(|error| {
-                    Error::Backend(format!("create private APFS live tree: {error}"))
-                })?;
-                TreeIndex::scan(&root.join(LIVE_DIR))
-                    .map_err(|error| Error::Backend(format!("index initial live tree: {error}")))?
-            }
-        };
+        let index = scanned;
         let manifest = Manifest {
             version: FORMAT_VERSION,
             mode,
@@ -223,10 +210,7 @@ impl State {
     }
 
     pub fn live(&self) -> PathBuf {
-        match self.manifest.mode {
-            Mode::Through => self.project.clone(),
-            Mode::Private => self.root.join(LIVE_DIR),
-        }
+        self.project.clone()
     }
 
     pub fn event_socket(&self) -> PathBuf {
@@ -502,67 +486,12 @@ impl State {
         Ok((target, paths.len()))
     }
 
-    pub fn commit(
-        &mut self,
-        target: Option<u64>,
-        endorsed_until: u64,
-    ) -> Result<(u64, Vec<crate::publog::PublogChange>)> {
+    pub fn commit(&mut self, target: Option<u64>) -> Result<(u64, usize)> {
         if let Some(target) = target {
             self.abort(Some(target))?;
         }
-        // `.deltabox-theirs` drafts that `sync` materialized stay in the live
-        // view for the agent to merge against, but never cross into the host or
-        // the accepted baseline: dropping them from the publish set here excludes
-        // them from staging, both applies (host and base), and the publog at once.
-        // `pending_paths` itself is cleared below, so they simply stop being
-        // pending — they are not deleted from the working tree.
-        let paths: BTreeSet<String> = self
-            .manifest
-            .pending_paths
-            .iter()
-            .filter(|path| crate::publog::is_publishable(path.as_str()))
-            .cloned()
-            .collect();
-        if self.manifest.mode == Mode::Private {
-            validate_paths(
-                &self.root.join(BASE_DIR),
-                &self.project,
-                &paths,
-                endorsed_until,
-            )?;
-        }
-        // Describe what this commit publishes while the trees are still
-        // pre-apply: staged-vs-base presence yields the change kind, and the
-        // pre-apply host (base for through mode, whose host already carries
-        // the live view) yields `existed`. Sampling after apply would misread
-        // additions as modifications and cannot see checkpoint-target aborts.
-        let live_root = self.live();
-        let base_root = self.root.join(BASE_DIR);
-        let mut published = Vec::new();
-        for path in &paths {
-            let staged = fs::symlink_metadata(live_root.join(path)).ok();
-            let base = fs::symlink_metadata(base_root.join(path)).ok();
-            let host = if self.manifest.mode == Mode::Private {
-                fs::symlink_metadata(self.project.join(path)).ok()
-            } else {
-                base.clone()
-            };
-            let kind = match (&staged, &base) {
-                (Some(_), None) => crate::changeset::ChangeKind::Added,
-                (Some(_), Some(_)) => crate::changeset::ChangeKind::Modified,
-                (None, _) => crate::changeset::ChangeKind::Deleted,
-            };
-            let namespace_changed = matches!(
-                (&staged, &base),
-                (Some(staged), Some(base)) if staged.file_type() != base.file_type()
-            );
-            published.push(crate::publog::PublogChange {
-                path: path.clone(),
-                kind,
-                existed: host.is_some(),
-                namespace_changed,
-            });
-        }
+        let paths = self.manifest.pending_paths.clone();
+        let applied = paths.len();
         let id = Uuid::new_v4().to_string();
         let transaction_root = self.root.join(TRANSACTIONS_DIR).join(&id);
         fs::create_dir_all(&transaction_root)?;
@@ -578,14 +507,6 @@ impl State {
             &paths,
             self.manifest.durable,
         )?;
-        if self.manifest.mode == Mode::Private {
-            capture_snapshot(
-                &self.project,
-                &transaction_root.join("host-backup"),
-                &paths,
-                self.manifest.durable,
-            )?;
-        }
         save_json(
             &self.root.join(TRANSACTION_FILE),
             &Transaction {
@@ -596,13 +517,6 @@ impl State {
             self.manifest.durable,
         )?;
         maybe_crash("macos_commit_prepared");
-        if self.manifest.mode == Mode::Private {
-            apply_snapshot(
-                &transaction_root.join("staged"),
-                &self.project,
-                self.manifest.durable,
-            )?;
-        }
         maybe_pause("publish_host_partially_applied");
         apply_snapshot(
             &transaction_root.join("staged"),
@@ -626,7 +540,7 @@ impl State {
         remove_path(&self.root.join(TRANSACTION_FILE))?;
         remove_path(&transaction_root)?;
         self.cleanup_orphans()?;
-        Ok((checkpoint_id, published))
+        Ok((checkpoint_id, applied))
     }
 
     fn require_checkpoint(&self, id: u64) -> Result<()> {
@@ -1122,64 +1036,6 @@ fn apply_snapshot(snapshot: &Path, target: &Path, durable: bool) -> Result<()> {
     Ok(())
 }
 
-fn validate_paths(
-    base: &Path,
-    host: &Path,
-    paths: &BTreeSet<String>,
-    endorsed_until: u64,
-) -> Result<()> {
-    // Digests of publications this session has ACKNOWLEDGED (its publog
-    // cursor covers them, i.e. it synced or started after they landed). A
-    // mismatching host file whose content is such a publication is accepted
-    // baseline movement. Publications past the cursor stay conflicts: the
-    // session has not seen them, so first-committer-wins must hold. Anything
-    // without a digest match (dirs, symlinks, strangers) fails closed.
-    let mut endorsed = std::collections::BTreeMap::new();
-    for entry in crate::publog::entries_since(host, 0)? {
-        if entry.seq > endorsed_until {
-            continue;
-        }
-        for (path, digest) in entry.digests {
-            endorsed.insert(path, digest);
-        }
-    }
-    let mut conflicts = Vec::new();
-    for path in paths {
-        let base_entry = existing(base.join(path));
-        let host_entry = existing(host.join(path));
-        if paths_equal(base_entry.as_deref(), host_entry.as_deref())? {
-            continue;
-        }
-        let host_path = host.join(path);
-        if host_path.is_file() {
-            if let Some(expected) = endorsed.get(path) {
-                if crate::publog::file_digest(&host_path)? == *expected {
-                    continue;
-                }
-            }
-        }
-        {
-            let host_change = match (&base_entry, &host_entry) {
-                (None, Some(_)) => ChangeKind::Added,
-                (Some(_), None) => ChangeKind::Deleted,
-                _ => ChangeKind::Modified,
-            };
-            conflicts.push(PathConflict {
-                path: path.clone(),
-                host_change,
-            });
-        }
-    }
-    if conflicts.is_empty() {
-        return Ok(());
-    }
-    let message = format!(
-        "host path changed after session start: {}",
-        conflicts[0].path
-    );
-    Err(Error::ProjectConflict(ConflictReport::new(message, conflicts)))
-}
-
 fn paths_equal(left: Option<&Path>, right: Option<&Path>) -> Result<bool> {
     let (Some(left), Some(right)) = (left, right) else {
         return Ok(left.is_none() && right.is_none());
@@ -1212,7 +1068,7 @@ fn files_equal(left: &Path, right: &Path) -> Result<bool> {
     }
 }
 
-fn recover_transaction(project: &Path, root: &Path) -> Result<()> {
+fn recover_transaction(_project: &Path, root: &Path) -> Result<()> {
     let path = root.join(TRANSACTION_FILE);
     if !path.exists() {
         return Ok(());
@@ -1226,13 +1082,6 @@ fn recover_transaction(project: &Path, root: &Path) -> Result<()> {
             &root.join(BASE_DIR),
             state.durable,
         )?;
-        if transaction.mode == Mode::Private {
-            apply_snapshot(
-                &transaction_root.join("host-backup"),
-                project,
-                state.durable,
-            )?;
-        }
     }
     remove_path(&path)?;
     remove_path(&transaction_root)
@@ -1779,7 +1628,7 @@ mod tests {
             reopened.index.as_ref().unwrap().entries.get("a.txt"),
             Some(&Entry::read(&project.path().join("a.txt")).unwrap())
         );
-        reopened.commit(None, 0).unwrap();
+        reopened.commit(None).unwrap();
         assert_eq!(reopened.manifest.index_generation, base_generation);
         assert_eq!(
             reopened.manifest.index_deltas,
@@ -1856,36 +1705,13 @@ mod tests {
             fs::read_to_string(project.path().join("a.txt")).unwrap(),
             "v1"
         );
-        state.commit(None, 0).unwrap();
+        state.commit(None).unwrap();
         fs::write(project.path().join("a.txt"), "pending").unwrap();
         state.mark_paths(["a.txt".into()]).unwrap();
         state.abort(None).unwrap();
         assert_eq!(
             fs::read_to_string(project.path().join("a.txt")).unwrap(),
             "v1"
-        );
-    }
-
-    #[test]
-    fn private_commit_publishes_and_abort_stays_private() {
-        let (project, mut state) = state(Mode::Private);
-        fs::write(state.live().join("a.txt"), "pending").unwrap();
-        state.mark_paths(["a.txt".into()]).unwrap();
-        assert_eq!(
-            fs::read_to_string(project.path().join("a.txt")).unwrap(),
-            "accepted"
-        );
-        state.abort(None).unwrap();
-        assert_eq!(
-            fs::read_to_string(state.live().join("a.txt")).unwrap(),
-            "accepted"
-        );
-        fs::write(state.live().join("a.txt"), "committed").unwrap();
-        state.mark_paths(["a.txt".into()]).unwrap();
-        state.commit(None, 0).unwrap();
-        assert_eq!(
-            fs::read_to_string(project.path().join("a.txt")).unwrap(),
-            "committed"
         );
     }
 
@@ -1900,7 +1726,7 @@ mod tests {
         state
             .mark_paths(["a.txt".into(), "peer.txt".into()])
             .unwrap();
-        state.commit(None, 0).unwrap();
+        state.commit(None).unwrap();
         fs::remove_file(project.path().join("a.txt")).unwrap();
         fs::remove_file(project.path().join("peer.txt")).unwrap();
         state
@@ -2091,13 +1917,10 @@ mod tests {
         }
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
 
-        for mode in [Mode::Through, Mode::Private] {
+        for mode in [Mode::Through] {
             let state_root = root.join(format!(".deltabox/test/{mode:?}"));
             let state = State::create(root, &state_root, mode, false, 1, "device".into()).unwrap();
             assert_mirrors(root, &state_root.join(BASE_DIR));
-            if mode == Mode::Private {
-                assert_mirrors(root, &state.live());
-            }
             assert_eq!(
                 state.index.as_ref().unwrap().entries,
                 TreeIndex::scan(&state.live()).unwrap().entries
@@ -2128,13 +1951,10 @@ mod tests {
             &directory,
         );
         let original = Entry::read(&directory).unwrap();
-        for mode in [Mode::Through, Mode::Private] {
+        for mode in [Mode::Through] {
             let state_root = root.join(format!(".deltabox/test/{mode:?}"));
             let state = State::create(root, &state_root, mode, false, 1, "device".into()).unwrap();
             assert_mirrors(root, &state_root.join(BASE_DIR));
-            if mode == Mode::Private {
-                assert_mirrors(root, &state.live());
-            }
             assert_eq!(Entry::read(&directory).unwrap(), original);
         }
         command("/bin/chmod", &["-RN"], root);
@@ -2457,7 +2277,7 @@ mod tests {
         fs::write(project.path().join("a.txt"), "three").unwrap();
         state.mark_paths(["a.txt".into()]).unwrap();
 
-        state.commit(Some(one), 0).unwrap();
+        state.commit(Some(one)).unwrap();
         assert_eq!(
             fs::read_to_string(project.path().join("a.txt")).unwrap(),
             "one"

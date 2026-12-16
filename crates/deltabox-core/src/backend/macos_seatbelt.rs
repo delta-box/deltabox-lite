@@ -10,18 +10,13 @@ use crate::snapshot::{
     build_scan_entries, clone_or_copy_file, diff_snapshots, preserve_symlink_times,
 };
 use crate::worker::{scan_root, ScanEntry};
-use base64::Engine;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::IpAddr;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
@@ -36,251 +31,132 @@ struct SessionState {
     runtime: PathBuf,
     mapper: PathMapper,
     profile: String,
-    proxy: Option<ProxyHandle>,
     network_proxy: Option<crate::network::NetworkProxy>,
     rustup_home: Option<PathBuf>,
 }
 
-struct ProxyHandle {
-    port: u16,
-    token: String,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+/// Long-lived Bash process confined inside a macOS Seatbelt sandbox.
+///
+/// Reuses one `sandbox-exec -p <profile> bash --noprofile --norc` child across
+/// ordinary `bash -c` invocations, eliminating per-exec sandbox spawn overhead
+/// while preserving Seatbelt filesystem confinement, scrubbed environment,
+/// resource limits, and the unified `NetworkProxy`.
+pub(crate) struct PersistentSandboxedBash {
+    shell: crate::trusted::PersistentBash,
+    mapper: PathMapper,
+    root: PathBuf,
+    network_proxy: Option<crate::network::NetworkProxy>,
 }
 
-impl Drop for ProxyHandle {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+impl PersistentSandboxedBash {
+    pub(crate) fn start(spec: &SessionSpec) -> Result<Self> {
+        spec.policy.validate()?;
+        let backend = SeatbeltBackend::new_direct();
+        if !backend.is_supported() {
+            return Err(Error::Unsupported(
+                "/usr/bin/sandbox-exec is unavailable".into(),
+            ));
         }
-    }
-}
-
-impl ProxyHandle {
-    fn start(allow: Vec<String>, max_connections: usize) -> Result<Self> {
-        for target in &allow {
-            split_target(target)?;
-        }
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        listener.set_nonblocking(true)?;
-        let port = listener.local_addr()?.port();
-        let token = uuid::Uuid::new_v4().simple().to_string();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let active = Arc::new(AtomicUsize::new(0));
-        let thread_token = token.clone();
-        let thread = std::thread::spawn(move || {
-            while !thread_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        if active.fetch_add(1, Ordering::Relaxed) >= max_connections {
-                            active.fetch_sub(1, Ordering::Relaxed);
-                            drop(stream);
-                            continue;
-                        }
-                        let allow = allow.clone();
-                        let token = thread_token.clone();
-                        let active = Arc::clone(&active);
-                        std::thread::spawn(move || {
-                            if stream.set_nonblocking(false).is_ok() {
-                                let _ = serve_proxy_connection(stream, &allow, &token);
-                            }
-                            active.fetch_sub(1, Ordering::Relaxed);
-                        });
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
+        let state = backend.build_state(spec, spec.project.clone())?;
+        let mut command = Command::new(SANDBOX_EXEC);
+        command
+            .arg("-p")
+            .arg(&state.profile)
+            .arg("bash")
+            .args(["--noprofile", "--norc"])
+            .current_dir(&state.root)
+            .env_clear();
+        for key in [
+            "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "SHELL", "TERM", "TZ", "USER",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
             }
-        });
+        }
+        if let Ok(path) = std::env::var("PATH") {
+            let mapped = state.mapper.map_env("PATH", &path)?;
+            command.env("PATH", developer_tool_path(&mapped));
+        }
+        let home = state.runtime.join("home");
+        command.env("HOME", &home);
+        command.env("TMPDIR", state.runtime.join("tmp"));
+        command.env("XDG_CACHE_HOME", home.join(".cache"));
+        command.env("XDG_CONFIG_HOME", home.join(".config"));
+        if let Some(rustup_home) = &state.rustup_home {
+            command.env("RUSTUP_HOME", rustup_home);
+        }
+        if let Some(sdkroot) = host_sdkroot() {
+            command.env("SDKROOT", sdkroot);
+        }
+        if let Some(proxy) = &state.network_proxy {
+            let mut dummy = ExecRequest {
+                argv: Vec::new(),
+                cwd: None,
+                env: None,
+            };
+            proxy.environment(&mut dummy);
+            for (key, value) in dummy.env.unwrap_or_default() {
+                command.env(key, value);
+            }
+        }
+        apply_limits(&mut command, &state.spec.policy);
+        let shell = crate::trusted::PersistentBash::start_with_command(command, false)?;
         Ok(Self {
-            port,
-            token,
-            stop,
-            thread: Some(thread),
+            shell,
+            mapper: state.mapper,
+            root: state.root,
+            network_proxy: state.network_proxy,
         })
     }
-}
 
-fn serve_proxy_connection(mut client: TcpStream, allow: &[String], token: &str) -> Result<()> {
-    client.set_read_timeout(Some(Duration::from_secs(30)))?;
-    client.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let request = read_proxy_headers(&mut client)?;
-    let split = request
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| index + 4)
-        .ok_or_else(|| Error::Backend("proxy request has incomplete headers".into()))?;
-    let head = std::str::from_utf8(&request[..split])
-        .map_err(|_| Error::Backend("proxy request headers are not UTF-8".into()))?;
-    if !proxy_auth_matches(head, token) {
-        client.write_all(
-            b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
-        )?;
-        return Ok(());
-    }
-    let first = head
-        .lines()
-        .next()
-        .ok_or_else(|| Error::Backend("proxy request is empty".into()))?;
-    let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let target = parts.next().unwrap_or_default();
-    if method.eq_ignore_ascii_case("CONNECT") {
-        let (host, port) = split_target(target)?;
-        if !target_is_allowed(&host, port, allow) {
-            client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")?;
-            return Ok(());
+    pub(crate) fn exec(&mut self, mut req: ExecRequest) -> Result<ExecResult> {
+        let cwd = req
+            .cwd
+            .as_deref()
+            .map(|path| self.mapper.map_path(path))
+            .unwrap_or_else(|| self.root.clone());
+        if !cwd.starts_with(&self.root) {
+            return Err(Error::InvalidPolicy(
+                "exec cwd is outside the sandbox project".into(),
+            ));
         }
-        let mut upstream = TcpStream::connect((host.as_str(), port))?;
-        proxy_debug(format_args!(
-            "CONNECT {host}:{port} via {}",
-            upstream.peer_addr()?
-        ));
-        upstream.set_read_timeout(None)?;
-        upstream.set_write_timeout(None)?;
-        client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-        client.set_read_timeout(None)?;
-        client.set_write_timeout(None)?;
-        proxy_debug(format_args!(
-            "CONNECT buffered tunnel bytes={}",
-            request.len().saturating_sub(split)
-        ));
-        if request.len() > split {
-            upstream.write_all(&request[split..])?;
+        let env = req
+            .env
+            .take()
+            .map(|values| {
+                values
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let mapped = self.mapper.map_env(&key, &value)?;
+                        Ok((
+                            key.clone(),
+                            if key == "PATH" {
+                                developer_tool_path(&mapped)
+                            } else {
+                                mapped
+                            },
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        let mut mapped = ExecRequest {
+            argv: req
+                .argv
+                .iter()
+                .map(|arg| self.mapper.map_arg(arg))
+                .collect(),
+            cwd: Some(cwd),
+            env,
+        };
+        if let Some(proxy) = &self.network_proxy {
+            proxy.environment(&mut mapped);
         }
-        relay_streams(client, upstream)?;
-        return Ok(());
-    }
-
-    let (host, port, path) = parse_http_target(target)?;
-    if !target_is_allowed(&host, port, allow) {
-        client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")?;
-        return Ok(());
-    }
-    let mut upstream = TcpStream::connect((host.as_str(), port))?;
-    let version = parts.next().unwrap_or("HTTP/1.1");
-    write!(upstream, "{method} {path} {version}\r\n")?;
-    for line in head.lines().skip(1) {
-        if line.is_empty()
-            || line
-                .to_ascii_lowercase()
-                .starts_with("proxy-authorization:")
-            || line.to_ascii_lowercase().starts_with("proxy-connection:")
-        {
-            continue;
+        let mut result = self.shell.execute(&mapped)?;
+        if let Some(proxy) = &self.network_proxy {
+            result.network_denials = proxy.denials();
         }
-        write!(upstream, "{line}\r\n")?;
-    }
-    upstream.write_all(b"\r\n")?;
-    if request.len() > split {
-        upstream.write_all(&request[split..])?;
-    }
-    client.set_read_timeout(None)?;
-    client.set_write_timeout(None)?;
-    relay_streams(client, upstream)?;
-    Ok(())
-}
-
-fn read_proxy_headers(stream: &mut TcpStream) -> Result<Vec<u8>> {
-    const MAX_HEADERS: usize = 64 * 1024;
-    let mut data = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    while data.len() < MAX_HEADERS {
-        let read = stream.read(&mut chunk)?;
-        if read == 0 {
-            break;
-        }
-        data.extend_from_slice(&chunk[..read]);
-        if data.windows(4).any(|window| window == b"\r\n\r\n") {
-            return Ok(data);
-        }
-    }
-    Err(Error::Backend("proxy request headers exceed 64 KiB".into()))
-}
-
-fn proxy_auth_matches(headers: &str, token: &str) -> bool {
-    let expected = base64::engine::general_purpose::STANDARD.encode(format!("deltabox:{token}"));
-    headers.lines().any(|line| {
-        line.split_once(':').is_some_and(|(key, value)| {
-            key.eq_ignore_ascii_case("proxy-authorization")
-                && value.trim() == format!("Basic {expected}")
-        })
-    })
-}
-
-fn parse_http_target(target: &str) -> Result<(String, u16, String)> {
-    let rest = target
-        .strip_prefix("http://")
-        .ok_or_else(|| Error::Backend("proxy only accepts HTTP absolute-form requests".into()))?;
-    let (authority, path) = rest
-        .split_once('/')
-        .map(|(authority, path)| (authority, format!("/{path}")))
-        .unwrap_or((rest, "/".to_string()));
-    let (host, port) = if authority.starts_with('[') || authority.contains(':') {
-        split_target(authority)?
-    } else {
-        (authority.to_ascii_lowercase(), 80)
-    };
-    Ok((host, port, path))
-}
-
-fn target_is_allowed(host: &str, port: u16, allow: &[String]) -> bool {
-    allow.iter().any(|target| {
-        split_target(target).is_ok_and(|(allowed_host, allowed_port)| {
-            allowed_host
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(host.trim_end_matches('.'))
-                && allowed_port == port
-        })
-    })
-}
-
-fn relay_streams(client: TcpStream, upstream: TcpStream) -> Result<()> {
-    let mut client_read = client.try_clone()?;
-    let mut upstream_write = upstream.try_clone()?;
-    let left = std::thread::spawn(move || relay_one_way(&mut client_read, &mut upstream_write));
-    let mut upstream_read = upstream;
-    let mut client_write = client;
-    let right = relay_one_way(&mut upstream_read, &mut client_write);
-    let left = left
-        .join()
-        .map_err(|_| Error::Backend("proxy relay thread panicked".into()))?;
-    proxy_debug(format_args!(
-        "relay client->upstream={left:?} upstream->client={right:?}"
-    ));
-    left.1?;
-    right.1?;
-    Ok(())
-}
-
-fn relay_one_way(read: &mut TcpStream, write: &mut TcpStream) -> (u64, std::io::Result<()>) {
-    let mut total = 0;
-    let mut buffer = [0u8; 32 * 1024];
-    loop {
-        match read.read(&mut buffer) {
-            Ok(0) => return (total, Ok(())),
-            Ok(count) => {
-                if let Err(error) = write.write_all(&buffer[..count]) {
-                    return (total, Err(error));
-                }
-                if let Err(error) = write.flush() {
-                    return (total, Err(error));
-                }
-                total += count as u64;
-            }
-            Err(error) => return (total, Err(error)),
-        }
-    }
-}
-
-fn proxy_debug(args: std::fmt::Arguments<'_>) {
-    if cfg!(debug_assertions) && std::env::var_os("DELTABOX_PROXY_DEBUG").is_some() {
-        eprintln!("deltabox proxy: {args}");
+        Ok(result)
     }
 }
 
@@ -308,7 +184,13 @@ impl SeatbeltBackend {
 
     fn build_state(&self, original: &SessionSpec, root: PathBuf) -> Result<SessionState> {
         let mut effective = original.clone();
-        let network_proxy = crate::network::NetworkProxy::prepare(&mut effective.policy)?;
+        let network_proxy = match crate::network::NetworkProxy::prepare(&mut effective.policy)? {
+            Some(proxy) => Some(proxy),
+            None => crate::network::NetworkProxy::prepare_static(
+                &mut effective.policy,
+                &is_direct_network_target,
+            )?,
+        };
         let spec = &effective;
         let runtime = spec.store_dir.join("macos-runtime");
         std::fs::create_dir_all(runtime.join("home/.cache"))?;
@@ -321,29 +203,11 @@ impl SeatbeltBackend {
         let mapper = PathMapper::new(host.clone(), root.clone());
         let rustup_home = host_rustup_home();
         let tool_roots: Vec<PathBuf> = rustup_home.iter().cloned().collect();
-        let proxy = if spec.policy.network.mode == NetworkMode::Allowlist
-            && spec
-                .policy
-                .network
-                .allow
-                .iter()
-                .any(|target| !is_direct_network_target(target))
-        {
-            let max_connections =
-                spec.policy.limits.max_processes.unwrap_or(32).clamp(1, 128) as usize;
-            Some(ProxyHandle::start(
-                spec.policy.network.allow.clone(),
-                max_connections,
-            )?)
-        } else {
-            None
-        };
         let profile = build_profile(
             &spec.policy,
             &root,
             &runtime,
             &host,
-            proxy.as_ref().map(|proxy| proxy.port),
             &tool_roots,
             spec.resolved_deny_paths.as_deref().unwrap_or_default(),
         )?;
@@ -353,7 +217,6 @@ impl SeatbeltBackend {
             runtime,
             mapper,
             profile,
-            proxy,
             network_proxy,
             rustup_home,
         })
@@ -494,32 +357,6 @@ impl SandboxBackend for SeatbeltBackend {
                     mapped
                 },
             );
-        }
-        if let Some(proxy) = &state.proxy {
-            let url = format!("http://deltabox:{}@127.0.0.1:{}", proxy.token, proxy.port);
-            for key in [
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-            ] {
-                command.env(key, &url);
-            }
-            let no_proxy = state
-                .spec
-                .policy
-                .network
-                .allow
-                .iter()
-                .filter_map(|target| split_target(target).ok())
-                .filter(|(host, _)| is_local_host(host))
-                .map(|(host, _)| host)
-                .collect::<Vec<_>>()
-                .join(",");
-            command.env("NO_PROXY", &no_proxy);
-            command.env("no_proxy", no_proxy);
         }
         apply_limits(&mut command, &state.spec.policy);
 
@@ -802,7 +639,6 @@ fn build_profile(
     root: &Path,
     runtime: &Path,
     host: &Path,
-    proxy_port: Option<u16>,
     tool_roots: &[PathBuf],
     protected_paths: &[PathBuf],
 ) -> Result<String> {
@@ -980,11 +816,6 @@ fn build_profile(
                     ));
                 }
             }
-            if let Some(port) = proxy_port {
-                lines.push(format!(
-                    "(allow network-outbound (remote ip \"localhost:{port}\"))"
-                ));
-            }
         }
     }
     Ok(lines.join("\n"))
@@ -1145,17 +976,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn proxy_connect_request(port: u16, token: &str, target: &str) -> TcpStream {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let auth = base64::engine::general_purpose::STANDARD.encode(format!("deltabox:{token}"));
-        write!(
-            stream,
-            "CONNECT {target} HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
-        )
-        .unwrap();
-        stream
-    }
-
     #[test]
     fn profile_escapes_paths_and_denies_secrets() {
         let profile = build_profile(
@@ -1163,7 +983,6 @@ mod tests {
             Path::new("/tmp/a project"),
             Path::new("/tmp/runtime"),
             Path::new("/tmp/host"),
-            None,
             &[],
             &[],
         )
@@ -1182,7 +1001,6 @@ mod tests {
             Path::new("/tmp/host/.deltabox/shadow"),
             Path::new("/tmp/runtime"),
             Path::new("/tmp/host"),
-            None,
             &[],
             &[],
         )
@@ -1197,7 +1015,6 @@ mod tests {
             Path::new("/tmp/private/live"),
             Path::new("/tmp/runtime"),
             Path::new("/tmp/host"),
-            None,
             &[],
             &[],
         )
@@ -1236,51 +1053,32 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_proxy_relays_only_allowlisted_targets() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let target_port = listener.local_addr().unwrap().port();
-        let target = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut ping = [0u8; 4];
-            stream.read_exact(&mut ping).unwrap();
-            assert_eq!(&ping, b"ping");
-            stream.write_all(b"pong").unwrap();
-        });
-        let proxy = ProxyHandle::start(vec![format!("localhost:{target_port}")], 8).unwrap();
-        let mut stream = proxy_connect_request(
-            proxy.port,
-            &proxy.token,
-            &format!("localhost:{target_port}"),
-        );
-        let response = read_proxy_headers(&mut stream).unwrap();
-        assert!(String::from_utf8_lossy(&response).contains("200 Connection Established"));
-        stream.write_all(b"ping").unwrap();
-        let mut pong = [0u8; 4];
-        stream.read_exact(&mut pong).unwrap();
-        assert_eq!(&pong, b"pong");
-        target.join().unwrap();
-
-        let mut denied = proxy_connect_request(proxy.port, &proxy.token, "localhost:9");
-        let response = read_proxy_headers(&mut denied).unwrap();
-        assert!(String::from_utf8_lossy(&response).contains("403 Forbidden"));
-    }
-
-    #[test]
     fn hostname_allowlist_profile_exposes_only_the_proxy() {
         let mut policy = Policy::default_agent();
         policy.network.mode = NetworkMode::Allowlist;
         policy.network.allow = vec!["registry.npmjs.org:443".into()];
+        let proxy = crate::network::NetworkProxy::prepare_static(
+            &mut policy,
+            &is_direct_network_target,
+        )
+        .unwrap()
+        .expect("hostname allowlist starts NetworkProxy");
+        let port = policy.network.allow[0]
+            .rsplit_once(':')
+            .unwrap()
+            .1
+            .to_string();
         let profile = build_profile(
             &policy,
             Path::new("/tmp/shadow"),
             Path::new("/tmp/runtime"),
             Path::new("/tmp/host"),
-            Some(43210),
             &[],
             &[],
         )
         .unwrap();
-        assert!(profile.contains("localhost:43210"));
+        drop(proxy);
+        assert!(profile.contains(&format!("localhost:{port}")));
         assert!(!profile.contains("registry.npmjs.org"));
     }
 }

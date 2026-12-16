@@ -45,9 +45,6 @@ enum Command {
     Diff(DiffArgs),
     /// Commit pending changes to the real project.
     Commit(CommitArgs),
-    /// Fold sibling publications into the session: refresh the baseline and
-    /// materialize `.deltabox-theirs` copies for conflicting paths.
-    Sync(SyncArgs),
     /// Abort pending changes back to a checkpoint.
     Abort(AbortArgs),
     /// Manage a persistent task/tool review scope.
@@ -345,15 +342,6 @@ struct FsHelperArgs {
 }
 
 
-/// On a structured commit conflict, list every conflicting path on stderr so
-/// callers (humans and agents) see the whole reconciliation surface at once.
-#[derive(clap::Args)]
-struct SyncArgs {
-    session: String,
-    #[arg(long, default_value = ".")]
-    project: std::path::PathBuf,
-}
-
 fn render_conflict(error: &deltabox_core::error::Error) {
     if let deltabox_core::error::Error::ProjectConflict(report) = error {
         eprintln!("deltabox: commit blocked: project changed outside deltabox");
@@ -519,70 +507,17 @@ fn main() -> anyhow::Result<()> {
             // invocation: no process respawn and no agent turnaround between
             // the rejection and the refreshed baseline, which is where a
             // sibling would otherwise land first and force another round.
-            const OURS_MAX_RETRIES: u64 = 10;
-            let mut sync_retries: u64 = 0;
-            loop {
-                let result = manager.commit(CommitParams {
-                    session_id: args.session.clone(),
-                    checkpoint: args.checkpoint.clone(),
-                    ours: args.ours,
-                });
-                match result {
-                    Ok(result) => {
-                        if sync_retries > 0 {
-                            let mut value = serde_json::to_value(&result)?;
-                            value["sync_retries"] = sync_retries.into();
-                            println!("{}", serde_json::to_string_pretty(&value)?);
-                        } else {
-                            println!("{}", serde_json::to_string_pretty(&result)?);
-                        }
-                        break;
-                    }
-                    Err(error @ deltabox_core::error::Error::ProjectConflict(_))
-                        if args.sync =>
-                    {
-                        let synced = match manager.sync(&args.session) {
-                            Ok(synced) => synced,
-                            Err(sync_error) => {
-                                render_conflict(&error);
-                                eprintln!("deltabox: --sync fallback failed: {sync_error}");
-                                return Err(error.into());
-                            }
-                        };
-                        // Retry only while folding made progress: with the
-                        // in-lock `ours` policy a surviving conflict means a
-                        // stranger change (or an unendorsed path), which no
-                        // amount of retrying resolves.
-                        if args.ours
-                            && synced.folded_publications > 0
-                            && sync_retries < OURS_MAX_RETRIES
-                        {
-                            sync_retries += 1;
-                            continue;
-                        }
-                        // Not committed, but the baseline is already folded
-                        // and the theirs drafts exist: the caller can merge
-                        // and recommit without another sync round-trip.
-                        let mut value = serde_json::to_value(&synced)?;
-                        value["committed"] = serde_json::Value::Bool(false);
-                        if sync_retries > 0 {
-                            value["sync_retries"] = sync_retries.into();
-                        }
-                        println!("{}", serde_json::to_string_pretty(&value)?);
-                        render_conflict(&error);
-                        return Err(error.into());
-                    }
-                    Err(error) => {
-                        render_conflict(&error);
-                        return Err(error.into());
-                    }
+            match manager.commit(CommitParams {
+                session_id: args.session,
+                checkpoint: args.checkpoint,
+                ours: args.ours,
+            }) {
+                Ok(result) => println!("{}", serde_json::to_string_pretty(&result)?),
+                Err(error) => {
+                    render_conflict(&error);
+                    return Err(error.into());
                 }
             }
-        }
-        Command::Sync(args) => {
-            let manager = SessionCoordinator::new(&args.project, None)?;
-            let result = manager.sync(&args.session)?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Abort(args) => {
             let manager = SessionCoordinator::new(&args.project, None)?;
@@ -910,22 +845,16 @@ fn prompt_run_action() -> anyhow::Result<RunAction> {
     }
 }
 
-fn print_start_notice(info: &deltabox_core::protocol::SessionInfo) {
-    if info.filesystem.resolved_fs_mode == FilesystemMode::CbcowThrough {
-        eprintln!(
-            "deltabox: host changes are immediate; commit accepts them and abort reverts them"
-        );
-    } else if let Some(reason) = &info.filesystem.fallback_reason {
-        eprintln!("deltabox: requested filesystem is unavailable; using copy-private: {reason}");
-    }
+fn print_start_notice(_info: &deltabox_core::protocol::SessionInfo) {
+    eprintln!(
+        "deltabox: host changes are immediate; commit accepts them and abort reverts them"
+    );
 }
 
 fn parse_filesystem_mode(value: &str) -> Result<FilesystemMode, String> {
     match value {
         "cbcow-through" => Ok(FilesystemMode::CbcowThrough),
-        "cbcow-private" => Ok(FilesystemMode::CbcowPrivate),
-        "copy-private" => Ok(FilesystemMode::CopyPrivate),
-        _ => Err("expected cbcow-through, cbcow-private, or copy-private".into()),
+        _ => Err("expected cbcow-through".into()),
     }
 }
 

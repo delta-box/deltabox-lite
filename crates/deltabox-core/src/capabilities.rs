@@ -110,18 +110,11 @@ impl PlatformCapabilities {
     /// The table: every genuine limitation, and nothing else.
     pub fn for_platform(os: Os, fs_mode: FilesystemMode, execution: CommandExecutionMode) -> Self {
         use Feature::*;
-        let cbcow = fs_mode != FilesystemMode::CopyPrivate;
         let mut missing = Vec::new();
-        // Durability is a property of the CB-CoW engines everywhere.
-        if !cbcow {
-            missing.extend([StrictDurability, GroupCommit]);
-        }
         match os {
             Os::Linux => missing.push(BackgroundCount),
             Os::Macos => {
-                if cbcow {
-                    missing.push(GroupCommit);
-                }
+                missing.push(GroupCommit);
             }
             Os::Windows => {
                 missing.extend([
@@ -130,15 +123,9 @@ impl PlatformCapabilities {
                     Symlinks,
                     ResourceLimits,
                     BackgroundCount,
+                    GroupCommit,
+                    StrictDurability,
                 ]);
-                if cbcow {
-                    missing.push(GroupCommit);
-                    if fs_mode != FilesystemMode::CbcowPrivate {
-                        missing.push(StrictDurability);
-                    }
-                } else {
-                    missing.push(TrustedExecution);
-                }
             }
         }
         missing.sort_by_key(|f| *f as u8);
@@ -147,8 +134,8 @@ impl PlatformCapabilities {
             os,
             fs_mode,
             execution,
-            writes_through_before_commit: fs_mode == FilesystemMode::CbcowThrough,
-            publishes_git_metadata: cbcow,
+            writes_through_before_commit: true,
+            publishes_git_metadata: true,
             missing,
         }
     }
@@ -209,98 +196,64 @@ impl PlatformCapabilities {
     }
 }
 
-fn mode_name(mode: FilesystemMode) -> &'static str {
-    match mode {
-        FilesystemMode::CopyPrivate => "copy-private",
-        FilesystemMode::CbcowThrough => "cbcow-through",
-        FilesystemMode::CbcowPrivate => "cbcow-private",
-    }
+fn mode_name(_mode: FilesystemMode) -> &'static str {
+    "cbcow-through"
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const MODES: [FilesystemMode; 3] = [
-        FilesystemMode::CopyPrivate,
-        FilesystemMode::CbcowThrough,
-        FilesystemMode::CbcowPrivate,
-    ];
-
-    fn caps(os: Os, mode: FilesystemMode) -> PlatformCapabilities {
-        PlatformCapabilities::for_platform(os, mode, CommandExecutionMode::Sandboxed)
+    fn caps(os: Os) -> PlatformCapabilities {
+        PlatformCapabilities::for_platform(
+            os,
+            FilesystemMode::CbcowThrough,
+            CommandExecutionMode::Sandboxed,
+        )
     }
 
     #[test]
-    fn linux_lacks_only_an_exact_background_count_and_copy_private_durability() {
-        for mode in [FilesystemMode::CbcowThrough, FilesystemMode::CbcowPrivate] {
-            assert_eq!(caps(Os::Linux, mode).missing(), [Feature::BackgroundCount]);
-        }
-        assert_eq!(
-            caps(Os::Linux, FilesystemMode::CopyPrivate).missing(),
-            [Feature::StrictDurability, Feature::GroupCommit, Feature::BackgroundCount]
-        );
-        assert!(caps(Os::Linux, FilesystemMode::CbcowPrivate).degraded_protections().is_empty());
+    fn linux_lacks_only_an_exact_background_count() {
+        assert_eq!(caps(Os::Linux).missing(), [Feature::BackgroundCount]);
+        assert!(caps(Os::Linux).degraded_protections().is_empty());
     }
 
     #[test]
-    fn only_cbcow_modes_publish_git_metadata() {
+    fn cbcow_through_writes_before_commit_and_publishes_git_metadata() {
         for os in [Os::Linux, Os::Macos, Os::Windows] {
-            for mode in MODES {
-                assert_eq!(
-                    caps(os, mode).publishes_git_metadata,
-                    mode != FilesystemMode::CopyPrivate
-                );
-            }
+            assert!(caps(os).writes_through_before_commit);
+            assert!(caps(os).publishes_git_metadata);
         }
     }
 
     #[test]
     fn windows_limits_are_explicit() {
-        for mode in MODES {
-            let c = caps(Os::Windows, mode);
-            for f in [
-                Feature::ReadWriteProfile,
-                Feature::StandingWriteGrants,
-                Feature::Symlinks,
-                Feature::ResourceLimits,
-                Feature::BackgroundCount,
-                Feature::GroupCommit,
-            ] {
-                assert!(!c.supports(f), "{mode:?} {f:?}");
-            }
-            assert_eq!(c.degraded_protections(), ["resource-limits"]);
+        let c = caps(Os::Windows);
+        for f in [
+            Feature::ReadWriteProfile,
+            Feature::StandingWriteGrants,
+            Feature::Symlinks,
+            Feature::ResourceLimits,
+            Feature::BackgroundCount,
+            Feature::GroupCommit,
+            Feature::StrictDurability,
+        ] {
+            assert!(!c.supports(f), "{f:?}");
         }
-        assert!(caps(Os::Windows, FilesystemMode::CbcowPrivate).supports(Feature::StrictDurability));
-        assert!(!caps(Os::Windows, FilesystemMode::CbcowThrough).supports(Feature::StrictDurability));
-        assert!(!caps(Os::Windows, FilesystemMode::CopyPrivate).supports(Feature::TrustedExecution));
-        assert!(caps(Os::Windows, FilesystemMode::CbcowThrough).supports(Feature::TrustedExecution));
+        assert_eq!(c.degraded_protections(), ["resource-limits"]);
+        assert!(c.supports(Feature::TrustedExecution));
     }
 
     #[test]
     fn macos_cbcow_has_strict_durability_but_no_group_commit() {
-        for mode in [FilesystemMode::CbcowThrough, FilesystemMode::CbcowPrivate] {
-            let c = caps(Os::Macos, mode);
-            assert!(c.supports(Feature::StrictDurability));
-            assert!(!c.supports(Feature::GroupCommit));
-        }
-    }
-
-    #[test]
-    fn only_through_mode_writes_before_commit() {
-        for os in [Os::Linux, Os::Macos, Os::Windows] {
-            for mode in MODES {
-                assert_eq!(
-                    caps(os, mode).writes_through_before_commit,
-                    mode == FilesystemMode::CbcowThrough
-                );
-            }
-        }
+        let c = caps(Os::Macos);
+        assert!(c.supports(Feature::StrictDurability));
+        assert!(!c.supports(Feature::GroupCommit));
     }
 
     #[test]
     fn require_names_the_feature_mode_and_os() {
-        let error = caps(Os::Windows, FilesystemMode::CbcowThrough)
+        let error = caps(Os::Windows)
             .check_start(DurabilityMode::Strict, None)
             .unwrap_err();
         assert_eq!(
@@ -313,7 +266,7 @@ mod tests {
     fn trusted_sessions_report_no_degraded_protections() {
         let c = PlatformCapabilities::for_platform(
             Os::Windows,
-            FilesystemMode::CbcowPrivate,
+            FilesystemMode::CbcowThrough,
             CommandExecutionMode::Trusted,
         );
         assert!(c.degraded_protections().is_empty());
