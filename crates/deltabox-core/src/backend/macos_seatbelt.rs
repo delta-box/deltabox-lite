@@ -648,6 +648,7 @@ impl SandboxBackend for SeatbeltBackend {
             checkpoint_id: checkpoint_id.to_string(),
             applied,
             folded_publications: None,
+            merged_paths: None,
         })
     }
 

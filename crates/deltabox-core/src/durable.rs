@@ -451,6 +451,7 @@ impl DurableSessionManager {
                 .map(|change| PathConflict {
                     path: change.path.clone(),
                     host_change: change.kind,
+                    markers_written: false,
                 })
                 .collect();
             return Err(Error::ProjectConflict(ConflictReport::new(
@@ -544,6 +545,7 @@ impl DurableSessionManager {
             checkpoint_id: id,
             applied,
             folded_publications: None,
+            merged_paths: None,
         })
     }
 
@@ -625,6 +627,7 @@ impl DurableSessionManager {
             session_id: session_id.to_string(),
             checkpoint: None,
             ours: false,
+            merge: false,
         })?;
         self.save_active_review(session_id, None)?;
         Ok(result)

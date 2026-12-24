@@ -1262,6 +1262,7 @@ impl Session {
                 checkpoint_id,
                 applied: 0,
                 folded_publications: None,
+                merged_paths: None,
             });
         }
         let changes = self.describe(
@@ -1353,6 +1354,7 @@ impl Session {
                         (_, None) => ChangeKind::Deleted,
                         _ => ChangeKind::Modified,
                     },
+                    markers_written: false,
                 })
                 .collect();
             if !drift.is_empty() {
@@ -1374,7 +1376,7 @@ impl Session {
                     Ok(_) => {
                         return Err(Error::ProjectConflict(ConflictReport::new(
                             "a new path already exists in the real project under another name (a short name or a hidden path)",
-                            vec![PathConflict { path: slash(&entry.path), host_change: ChangeKind::Added }],
+                            vec![PathConflict { path: slash(&entry.path), host_change: ChangeKind::Added, markers_written: false }],
                         )))
                     }
                     Err(e) => return Err(e.into()),
@@ -1397,6 +1399,7 @@ impl Session {
             checkpoint_id,
             applied: changes.len(),
             folded_publications: None,
+            merged_paths: None,
         };
         if let Err(error) = private::publish(
             &self.store,
@@ -1404,6 +1407,7 @@ impl Session {
             &next,
             &changes,
             &publication,
+            false,
             false,
             &check,
         ) {

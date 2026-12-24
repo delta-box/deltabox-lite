@@ -196,6 +196,15 @@ pub struct CommitParams {
     /// qualifies — changes made outside deltabox still fail closed.
     #[serde(default)]
     pub ours: bool,
+    /// Pre-declared commit-time 3-way text merge policy: contested regular
+    /// text files whose host content is a digest-endorsed sibling publication
+    /// are merged (base vs ours vs theirs) inside the publish-lock window.
+    /// Clean merges publish automatically; overlapping edits abort the commit
+    /// (leaving the host untouched) and write conflict markers into the
+    /// session's private workspace. Non-text, oversized, structural, or
+    /// non-sibling changes keep failing closed.
+    #[serde(default)]
+    pub merge: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -576,6 +585,9 @@ pub struct CommitResult {
     /// baseline: orchestrators must re-verify (build/test) after integration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folded_publications: Option<u64>,
+    /// Paths automatically merged at commit time via 3-way text merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

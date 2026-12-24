@@ -134,7 +134,7 @@ fn private_writes_abort_and_commit_stay_isolated_across_restarts() {
     assert_eq!(fs::read(f.live("a")).unwrap(), b"old");
     assert!(!f.live("new.txt").exists());
     f.write("a", 0, b"new");
-    let (_, applied, _) = f.engine.commit_private(None, false).unwrap();
+    let (_, applied, _, _) = f.engine.commit_private(None, false, false).unwrap();
     assert_eq!(applied, 1);
     assert_eq!(fs::read(f.source("a")).unwrap(), b"new");
     f.write("a", 0, b"bad");
@@ -165,7 +165,7 @@ fn private_disjoint_commits_preserve_sibling_work_and_overlap_conflicts() {
     f.write("dir\\a", 0, b"one");
     sibling.write_draft("dir\\b", b"two").unwrap();
     f.engine.commit(None).unwrap();
-    let (_, _, folded) = sibling.commit_private(None, false).unwrap();
+    let (_, _, folded, _) = sibling.commit_private(None, false, false).unwrap();
     assert_eq!(folded, 1);
     assert_eq!(fs::read(f.source("dir/a")).unwrap(), b"one");
     assert_eq!(fs::read(f.source("dir/b")).unwrap(), b"two");
@@ -207,12 +207,12 @@ fn private_ours_accepts_only_endorsed_sibling_content() {
     sibling.write_draft("a", b"sibling").unwrap();
     sibling.commit(None).unwrap();
     f.write("a", 0, b"our");
-    f.engine.commit_private(None, true).unwrap();
+    f.engine.commit_private(None, true, false).unwrap();
     assert_eq!(fs::read(f.source("a")).unwrap(), b"our");
     fs::write(f.source("a"), b"external").unwrap();
     f.write("a", 0, b"bad");
     assert!(matches!(
-        f.engine.commit_private(None, true),
+        f.engine.commit_private(None, true, false),
         Err(crate::Error::ProjectConflict(_))
     ));
     assert_eq!(fs::read(f.source("a")).unwrap(), b"external");

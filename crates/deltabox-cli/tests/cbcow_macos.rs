@@ -1456,3 +1456,299 @@ fn commit_ours_covers_midsized_files() {
     assert_eq!(host.len(), 6291456);
     assert_eq!(&host[..2], b"b\n");
 }
+
+#[test]
+fn commit_merge_auto_merges_disjoint_sibling_edits() {
+    let env = SharedProject::new();
+    std::fs::write(
+        env.project.path().join("shared.txt"),
+        "line1\nline2\nline3\nline4\n",
+    )
+    .unwrap();
+    let a = sid_of(&{
+        let out = env.try_start("cbcow-private");
+        assert_ok(&out);
+        out
+    });
+    let b = sid_of(&{
+        let out = env.try_start("cbcow-private");
+        assert_ok(&out);
+        out
+    });
+    let project = env.project.path().to_str().unwrap().to_string();
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        [
+            "write",
+            &a,
+            "shared.txt",
+            "--content",
+            "LINE1_A\nline2\nline3\nline4\n",
+            "--project",
+            &project,
+        ],
+    ));
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        [
+            "write",
+            &b,
+            "shared.txt",
+            "--content",
+            "line1\nline2\nline3\nLINE4_B\n",
+            "--project",
+            &project,
+        ],
+    ));
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        ["commit", &a, "--project", &project],
+    ));
+
+    let out = command(
+        env.project.path(),
+        env.state.path(),
+        ["commit", &b, "--merge", "--project", &project],
+    );
+    assert_ok(&out);
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["folded_publications"], 1);
+    assert_eq!(payload["merged_paths"], serde_json::json!(["shared.txt"]));
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join("shared.txt")).unwrap(),
+        "LINE1_A\nline2\nline3\nLINE4_B\n"
+    );
+}
+
+#[test]
+fn commit_merge_writes_conflict_markers_and_recommits_after_resolution() {
+    let env = SharedProject::new();
+    std::fs::write(
+        env.project.path().join("shared.txt"),
+        "line1\nline2\nline3\n",
+    )
+    .unwrap();
+    let a = sid_of(&{
+        let out = env.try_start("cbcow-private");
+        assert_ok(&out);
+        out
+    });
+    let b = sid_of(&{
+        let out = env.try_start("cbcow-private");
+        assert_ok(&out);
+        out
+    });
+    let project = env.project.path().to_str().unwrap().to_string();
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        [
+            "write",
+            &a,
+            "shared.txt",
+            "--content",
+            "line1\nfrom_a\nline3\n",
+            "--project",
+            &project,
+        ],
+    ));
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        [
+            "write",
+            &b,
+            "shared.txt",
+            "--content",
+            "line1\nfrom_b\nline3\n",
+            "--project",
+            &project,
+        ],
+    ));
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        ["commit", &a, "--project", &project],
+    ));
+
+    // Overlapping edit: commit must fail without touching the host, and write
+    // standard conflict markers into session B's private workspace.
+    let out = command(
+        env.project.path(),
+        env.state.path(),
+        ["commit", &b, "--merge", "--project", &project],
+    );
+    assert!(!out.status.success(), "overlapping merge should abort commit");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("conflict markers written in workspace"),
+        "stderr={stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join("shared.txt")).unwrap(),
+        "line1\nfrom_a\nline3\n",
+        "host must remain untouched on merge conflict"
+    );
+
+    let read_out = command(
+        env.project.path(),
+        env.state.path(),
+        ["read", &b, "shared.txt", "--project", &project],
+    );
+    assert_ok(&read_out);
+    assert_eq!(
+        String::from_utf8_lossy(&read_out.stdout),
+        "line1\n<<<<<<< ours\nfrom_b\n=======\nfrom_a\n>>>>>>> theirs\nline3\n"
+    );
+
+    // Resolving the conflict markers in B and committing succeeds without an
+    // extra sync round-trip.
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        [
+            "write",
+            &b,
+            "shared.txt",
+            "--content",
+            "line1\nfrom_both\nline3\n",
+            "--project",
+            &project,
+        ],
+    ));
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        ["commit", &b, "--project", &project],
+    ));
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join("shared.txt")).unwrap(),
+        "line1\nfrom_both\nline3\n"
+    );
+}
+
+#[test]
+fn commit_merge_never_merges_stranger_edits() {
+    let env = SharedProject::new();
+    std::fs::write(
+        env.project.path().join("shared.txt"),
+        "line1\nline2\nline3\n",
+    )
+    .unwrap();
+    let s = sid_of(&{
+        let out = env.try_start("cbcow-private");
+        assert_ok(&out);
+        out
+    });
+    let project = env.project.path().to_str().unwrap().to_string();
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        [
+            "write",
+            &s,
+            "shared.txt",
+            "--content",
+            "line1\nline2\nSESSION3\n",
+            "--project",
+            &project,
+        ],
+    ));
+    // External (non-deltabox) edit on a disjoint line must still fail closed.
+    std::fs::write(
+        env.project.path().join("shared.txt"),
+        "STRANGER1\nline2\nline3\n",
+    )
+    .unwrap();
+
+    let out = command(
+        env.project.path(),
+        env.state.path(),
+        ["commit", &s, "--merge", "--project", &project],
+    );
+    assert!(!out.status.success(), "merge must never accept stranger edits");
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join("shared.txt")).unwrap(),
+        "STRANGER1\nline2\nline3\n"
+    );
+    let read_out = command(
+        env.project.path(),
+        env.state.path(),
+        ["read", &s, "shared.txt", "--project", &project],
+    );
+    assert_ok(&read_out);
+    assert_eq!(
+        String::from_utf8_lossy(&read_out.stdout),
+        "line1\nline2\nSESSION3\n",
+        "workspace must not receive markers for stranger edits"
+    );
+}
+
+#[test]
+fn commit_merge_rejects_binary_conflicts() {
+    let env = SharedProject::new();
+    std::fs::write(env.project.path().join("blob.bin"), b"\x00base\x01").unwrap();
+    let a = sid_of(&{
+        let out = env.try_start("cbcow-private");
+        assert_ok(&out);
+        out
+    });
+    let b = sid_of(&{
+        let out = env.try_start("cbcow-private");
+        assert_ok(&out);
+        out
+    });
+    let project = env.project.path().to_str().unwrap().to_string();
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        [
+            "write",
+            &a,
+            "blob.bin",
+            "--content-base64",
+            "AGFhYQE=",
+            "--project",
+            &project,
+        ],
+    ));
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        [
+            "write",
+            &b,
+            "blob.bin",
+            "--content-base64",
+            "AGJiYgE=",
+            "--project",
+            &project,
+        ],
+    ));
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        ["commit", &a, "--project", &project],
+    ));
+
+    let out = command(
+        env.project.path(),
+        env.state.path(),
+        ["commit", &b, "--merge", "--project", &project],
+    );
+    assert!(!out.status.success(), "binary conflict must fail closed");
+    assert_eq!(
+        std::fs::read(env.project.path().join("blob.bin")).unwrap(),
+        b"\x00aaa\x01"
+    );
+    let read_out = command(
+        env.project.path(),
+        env.state.path(),
+        ["read", &b, "blob.bin", "--project", &project],
+    );
+    assert_ok(&read_out);
+    assert_eq!(read_out.stdout, b"\x00bbb\x01");
+}
