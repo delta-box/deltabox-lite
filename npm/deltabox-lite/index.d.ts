@@ -159,6 +159,11 @@ export interface NativeCommitResult {
    * integration.
    */
   folded_publications?: number
+  /**
+   * Paths automatically merged at commit time via 3-way text merge; absent
+   * when no paths required merging.
+   */
+  merged_paths?: string[]
 }
 
 export interface NativeAbortResult {

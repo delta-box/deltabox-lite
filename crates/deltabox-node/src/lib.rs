@@ -360,6 +360,8 @@ pub struct NativeCommitResult {
     /// test) after integration.
     #[napi(js_name = "folded_publications")]
     pub folded_publications: Option<f64>,
+    #[napi(js_name = "merged_paths")]
+    pub merged_paths: Option<Vec<String>>,
 }
 
 #[napi(object)]
@@ -784,6 +786,7 @@ impl NativeDeltabox {
                     session_id,
                     checkpoint,
                     ours: false,
+                    merge: false,
                 })
                 .map(commit_result)
                 .map_err(native_error)
@@ -1174,6 +1177,7 @@ fn commit_result(value: CommitResult) -> NativeCommitResult {
         checkpoint_id: value.checkpoint_id,
         applied: value.applied as f64,
         folded_publications: value.folded_publications.map(|count| count as f64),
+        merged_paths: value.merged_paths,
     }
 }
 

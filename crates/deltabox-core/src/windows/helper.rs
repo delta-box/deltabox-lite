@@ -289,22 +289,24 @@ fn dispatch(engine: &Arc<Mutex<Engine>>, mount: &Mount, method: Method) -> Resul
                     serde_json::to_value(e.diff(p.from.as_deref(), p.to.as_deref())?)?
                 }
                 Method::ChangesCommit(p) => {
-                    let (checkpoint_id, applied, folded) =
+                    let (checkpoint_id, applied, folded, merged_paths) =
                         if e.manifest.fs_mode == FilesystemMode::CbcowPrivate {
-                            e.commit_private(p.checkpoint.as_deref(), p.ours)?
+                            e.commit_private(p.checkpoint.as_deref(), p.ours, p.merge)?
                         } else {
-                            if p.ours {
+                            if p.ours || p.merge {
                                 return Err(Error::Unsupported(
-                                    "through mode has no private publications to override".into(),
+                                    "through mode has no private publications to merge or override"
+                                        .into(),
                                 ));
                             }
                             let (id, applied) = e.commit(p.checkpoint.as_deref())?;
-                            (id, applied, 0)
+                            (id, applied, 0, Vec::new())
                         };
                     serde_json::to_value(CommitResult {
                         checkpoint_id,
                         applied,
                         folded_publications: (folded > 0).then_some(folded),
+                        merged_paths: (!merged_paths.is_empty()).then_some(merged_paths),
                     })?
                 }
                 Method::ChangesAbort(p) => {
@@ -344,12 +346,12 @@ fn dispatch(engine: &Arc<Mutex<Engine>>, mount: &Mount, method: Method) -> Resul
                     if e.manifest.review.is_none() {
                         return Err(Error::ReviewNotActive(p.session_id));
                     }
-                    let (checkpoint_id, applied, folded) =
+                    let (checkpoint_id, applied, folded, merged_paths) =
                         if e.manifest.fs_mode == FilesystemMode::CbcowPrivate {
-                            e.commit_private(None, false)?
+                            e.commit_private(None, false, false)?
                         } else {
                             let (id, applied) = e.commit(None)?;
-                            (id, applied, 0)
+                            (id, applied, 0, Vec::new())
                         };
                     e.manifest.review = None;
                     e.save()?;
@@ -357,6 +359,7 @@ fn dispatch(engine: &Arc<Mutex<Engine>>, mount: &Mount, method: Method) -> Resul
                         checkpoint_id,
                         applied,
                         folded_publications: (folded > 0).then_some(folded),
+                        merged_paths: (!merged_paths.is_empty()).then_some(merged_paths),
                     })?
                 }
                 Method::ReviewAbort(p) => {

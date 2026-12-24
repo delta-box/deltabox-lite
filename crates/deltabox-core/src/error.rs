@@ -58,6 +58,15 @@ pub struct ConflictReport {
 pub struct PathConflict {
     pub path: String,
     pub host_change: crate::changeset::ChangeKind,
+    /// True when commit-time 3-way merge wrote conflict markers (`<<<<<<<` /
+    /// `=======` / `>>>>>>>`) for this path into the session's private
+    /// workspace. The host project remains untouched.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub markers_written: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Reports are capped so one pathological drift cannot produce an unbounded

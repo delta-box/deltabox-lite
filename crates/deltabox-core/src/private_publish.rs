@@ -395,6 +395,7 @@ impl AcceptedIndex {
             Ok(Some(PathConflict {
                 path: label.to_string(),
                 host_change,
+                markers_written: false,
             }))
         }
     }

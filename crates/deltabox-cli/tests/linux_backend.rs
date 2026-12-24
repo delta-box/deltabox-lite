@@ -232,6 +232,7 @@ fn commit_applies_to_host() {
             session_id: sid.clone(),
             checkpoint: None,
             ours: false,
+            merge: false,
         })
         .unwrap();
     assert!(result.applied >= 1);
@@ -370,6 +371,7 @@ fn delete_then_checkpoint_then_commit_applies_deletion() {
             session_id: sid.clone(),
             checkpoint: None,
             ours: false,
+            merge: false,
         })
         .unwrap();
     assert!(
@@ -489,6 +491,7 @@ fn fs_read_write_roundtrip() {
             session_id: sid.clone(),
             checkpoint: None,
             ours: false,
+            merge: false,
         })
         .unwrap();
     assert!(path.exists());
