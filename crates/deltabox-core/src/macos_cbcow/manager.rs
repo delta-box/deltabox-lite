@@ -871,6 +871,7 @@ impl Manager {
         }
 
         self.finish_events(&mut state, &stream, true)?;
+        state.unmark_paths(&updated)?;
         self.save_merged_digests(&params.session_id, &endorsed_map)?;
         if !has_unresolved {
             let head = crate::publog::head_seq(&self.project)?;

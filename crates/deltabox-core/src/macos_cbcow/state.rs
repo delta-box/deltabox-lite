@@ -222,6 +222,19 @@ impl State {
         self.manifest.pending_paths.clone()
     }
 
+    pub fn unmark_paths(&mut self, paths: &[String]) -> Result<()> {
+        let mut changed = false;
+        for path in paths {
+            if self.manifest.pending_paths.remove(path) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_manifest()?;
+        }
+        Ok(())
+    }
+
     pub fn live(&self) -> PathBuf {
         match self.manifest.mode {
             Mode::Through => self.project.clone(),

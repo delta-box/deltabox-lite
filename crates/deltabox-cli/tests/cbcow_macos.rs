@@ -1353,7 +1353,10 @@ fn merge_3way_auto_merges_disjoint_edits_and_updates_uncontested_files() {
         "LINE1_A\nline2\nline3\nline4\n"
     );
 
-    assert_ok(&command(env.project.path(), env.state.path(), ["commit", &b, "--project", &project]));
+    let commit_b = command(env.project.path(), env.state.path(), ["commit", &b, "--project", &project]);
+    assert_ok(&commit_b);
+    let commit_payload: Value = serde_json::from_slice(&commit_b.stdout).unwrap();
+    assert_eq!(commit_payload["applied"], 1, "uncontested sibling file must not be re-published");
     assert_eq!(
         std::fs::read_to_string(env.project.path().join("shared.txt")).unwrap(),
         "LINE1_A\nline2\nline3\nLINE4_B\n"

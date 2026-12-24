@@ -197,7 +197,7 @@ fn private_merge_3way_updates_uncontested_and_marks_conflicts() {
     assert_eq!(merged.conflicts.len(), 1);
     assert!(merged.conflicts[0].markers_written);
     assert_eq!(fs::read(f.live("b")).unwrap(), b"stale\n");
-    f.write("a", 0, b"resolved\n");
+    f.engine.write_draft("a", b"resolved\n").unwrap();
     f.engine.commit(None).unwrap();
     assert_eq!(fs::read(f.source("a")).unwrap(), b"resolved\n");
     assert_eq!(fs::read(f.source("b")).unwrap(), b"stale\n");
