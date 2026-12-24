@@ -395,7 +395,7 @@ fn file_transactions() {
         assert_eq!(s.host_file("b.txt"), None, "{mode:?}");
 
         s.coordinator
-            .commit(CommitParams { session_id: s.id.clone(), checkpoint: None, ours: false, merge: false })
+            .commit(CommitParams { session_id: s.id.clone(), checkpoint: None, ours: false })
             .unwrap();
         assert!(s.pending().is_empty(), "{mode:?}");
         assert_eq!(s.host_file("a.txt").as_deref(), Some("v2"), "{mode:?}");
@@ -605,7 +605,7 @@ fn real_toolchains_git_and_node() {
         }
         if let Err(error) = s
             .coordinator
-            .commit(CommitParams { session_id: s.id.clone(), checkpoint: None, ours: false, merge: false })
+            .commit(CommitParams { session_id: s.id.clone(), checkpoint: None, ours: false })
         {
             panic!(
                 "{mode:?}: commit after git failed: {error}\nread-only files under the project and the session runtime:\n{}",

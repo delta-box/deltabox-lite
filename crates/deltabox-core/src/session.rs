@@ -737,7 +737,6 @@ mod tests {
                 checkpoint_id: checkpoint_id.to_string(),
                 applied: 1,
                 folded_publications: None,
-                merged_paths: None,
             })
         }
         fn abort_changes(
@@ -807,7 +806,6 @@ mod tests {
                 session_id: info.session_id.clone(),
                 checkpoint: None,
                 ours: false,
-                merge: false,
             })
             .unwrap();
         assert_eq!(committed.checkpoint_id, ckpt.id);
