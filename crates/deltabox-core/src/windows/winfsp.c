@@ -50,12 +50,19 @@ static DB_FS *owner(FSP_FILE_SYSTEM *fs) { return (DB_FS *)fs->UserContext; }
 static BOOL writable(UINT32 access) {
     return 0 != (access & (FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|DELETE|WRITE_DAC|WRITE_OWNER));
 }
-static NTSTATUS load_winfsp(void) {
-    if (winfsp) return STATUS_SUCCESS;
+static NTSTATUS resolve_winfsp_paths(WCHAR *dir_buf, DWORD dir_cap, WCHAR *dll_buf, DWORD dll_cap) {
     WCHAR install[32768]; DWORD size=sizeof(install);
     LSTATUS result=RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\WinFsp",L"InstallDir",
         RRF_RT_REG_SZ|RRF_SUBKEY_WOW6432KEY,NULL,install,&size);
+    if (result != ERROR_SUCCESS) {
+        size=sizeof(install);
+        result=RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\WinFsp",L"InstallDir",
+            RRF_RT_REG_SZ,NULL,install,&size);
+    }
     if (result != ERROR_SUCCESS) return db_status_from_win32(result);
+    if (dir_buf && dir_cap > 0) wcsncpy_s(dir_buf, dir_cap, install, _TRUNCATE);
+    size_t len=wcslen(install);
+    if (len > 0 && install[len-1] != L'\\' && install[len-1] != L'/') wcscat_s(install,32768,L"\\");
 #if defined(_M_ARM64)
     wcscat_s(install,32768,L"bin\\winfsp-a64.dll");
 #elif defined(_WIN64)
@@ -63,6 +70,28 @@ static NTSTATUS load_winfsp(void) {
 #else
     wcscat_s(install,32768,L"bin\\winfsp-x86.dll");
 #endif
+    if (dll_buf && dll_cap > 0) wcsncpy_s(dll_buf, dll_cap, install, _TRUNCATE);
+    return STATUS_SUCCESS;
+}
+#ifndef STATUS_DLL_NOT_FOUND
+#define STATUS_DLL_NOT_FOUND ((NTSTATUS)0xC0000135L)
+#endif
+__declspec(dllexport) NTSTATUS db_probe_winfsp(WCHAR *dir_buf, DWORD dir_cap, WCHAR *dll_buf, DWORD dll_cap) {
+    if (dir_buf && dir_cap > 0) dir_buf[0]=0;
+    if (dll_buf && dll_cap > 0) dll_buf[0]=0;
+    WCHAR dll[32768]={0};
+    NTSTATUS status=resolve_winfsp_paths(dir_buf,dir_cap,dll,32768);
+    if (!NT_SUCCESS(status)) return status;
+    if (dll_buf && dll_cap > 0) wcsncpy_s(dll_buf, dll_cap, dll, _TRUNCATE);
+    DWORD attr=GetFileAttributesW(dll);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return STATUS_DLL_NOT_FOUND;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS load_winfsp(void) {
+    if (winfsp) return STATUS_SUCCESS;
+    WCHAR install[32768];
+    NTSTATUS status=resolve_winfsp_paths(NULL,0,install,32768);
+    if (!NT_SUCCESS(status)) return status;
     winfsp=LoadLibraryExW(install,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!winfsp) return last_error();
 #define LOAD(field,name) do { *(FARPROC *)&field=GetProcAddress(winfsp,name); if (!field) return STATUS_PROCEDURE_NOT_FOUND; } while (0)

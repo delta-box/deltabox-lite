@@ -318,3 +318,59 @@ export function exec(
   sessionId: string,
   options: CommandOptions & { signal?: AbortSignal },
 ): Promise<NativeExecResult>
+
+/** Pinned official WinFsp MSI release metadata used by {@link installWinFsp}. */
+export interface WinFspReleaseInfo {
+  readonly version: string
+  readonly releaseTag: string
+  readonly msiUrl: string
+  readonly msiSha256: string
+  readonly downloadUrl: string
+  readonly wingetId: string
+  readonly wingetCommand: string
+}
+
+export const WINFSP_RELEASE: WinFspReleaseInfo
+
+export interface WinFspStatus {
+  platform: string
+  required: boolean
+  installed: boolean
+  installDir: string | null
+  dllPath: string | null
+  reason: string | null
+  downloadUrl: string
+  wingetCommand: string
+}
+
+export interface InstallWinFspOptions {
+  /** Installation method on Windows: `'auto'` (winget then verified MSI), `'winget'`, or `'msi'`. */
+  method?: 'auto' | 'winget' | 'msi'
+  /** Reinstall even if WinFsp is already detected. */
+  force?: boolean
+  /** Timeout in milliseconds for the installer subprocess (default: 300000). */
+  timeoutMs?: number
+  /** Optional progress callback for plugin UIs or logs. */
+  onProgress?: (event: { stage: string; message: string }) => void
+}
+
+export interface InstallWinFspResult extends WinFspStatus {
+  alreadyInstalled: boolean
+  method: 'existing' | 'winget' | 'msi' | null
+  error: string | null
+}
+
+/** Check whether WinFsp is installed (returns `required: false` on non-Windows). */
+export function checkWinFsp(): WinFspStatus
+
+/** Returns true if an error (e.g. from `startSession`) indicates WinFsp is missing. */
+export function isWinFspMissingError(error: unknown): boolean
+
+/** Format human-readable WinFsp installation guidance for logs or plugin UIs. */
+export function formatWinFspGuidance(status?: WinFspStatus): string
+
+/**
+ * Programmatically install WinFsp on Windows. Runs silently if already elevated,
+ * or triggers a single UAC prompt followed by a silent install with no wizard.
+ */
+export function installWinFsp(options?: InstallWinFspOptions): Promise<InstallWinFspResult>

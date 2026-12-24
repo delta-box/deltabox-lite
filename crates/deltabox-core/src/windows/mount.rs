@@ -48,10 +48,12 @@ impl Mount {
             )
         };
         if status < 0 {
-            return Err(Error::FilesystemUnavailable(format!(
-                "WinFsp mount failed (NTSTATUS 0x{:08x})",
-                status as u32
-            )));
+            let code = status as u32;
+            let detail = format!("WinFsp mount failed (NTSTATUS 0x{code:08x})");
+            if matches!(code, 0xc0000034 | 0xc0000135) || !crate::winfsp::detect().installed {
+                return Err(crate::winfsp::missing_error(Some(&detail)));
+            }
+            return Err(Error::FilesystemUnavailable(detail));
         }
         let mounted = Self {
             raw,

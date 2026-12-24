@@ -140,12 +140,26 @@ The prebuilt binaries ship for macOS (arm64, x64), Linux (x64, arm64), and
 Windows (x64). They can be found on the
 [GitHub release](https://github.com/delta-box/deltabox-lite/releases).
 
-On Windows, install [WinFsp](https://winfsp.dev/rel/) first, then use PowerShell:
+On Windows, use PowerShell to install `deltabox-lite` (the npm `postinstall` hook automatically installs [WinFsp](https://winfsp.dev/rel/) via `winget` or the verified official MSI if missing — approve the single UAC prompt, no reboot needed):
 
 ```powershell
 npm install --global deltabox-lite
 deltabox --version
 ```
+
+Or use the one-step PowerShell installer:
+
+```powershell
+irm https://raw.githubusercontent.com/delta-box/deltabox-lite/main/scripts/install.ps1 | iex
+```
+
+You can also install WinFsp directly with `winget`:
+
+```powershell
+winget install --id WinFsp.WinFsp --exact --silent --accept-package-agreements --accept-source-agreements
+```
+
+Set `DELTABOX_SKIP_WINFSP_INSTALL=1` to skip automatic WinFsp installation during `npm install` (CI environments skip it automatically). If WinFsp cannot be installed, use `--fs-mode copy-private`.
 
 Windows `deltabox` commands run directly from PowerShell. Pi's `bash` tool uses
 Pi's own shell selection, which defaults to Git Bash on Windows. The CLI does
