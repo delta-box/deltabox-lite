@@ -35,8 +35,8 @@ pub enum Method {
     ChangesCommit(CommitParams),
     #[serde(rename = "changes.abort")]
     ChangesAbort(AbortParams),
-    #[serde(rename = "session.sync")]
-    SessionSync(SyncParams),
+    #[serde(rename = "session.merge")]
+    SessionMerge(MergeParams),
     #[serde(rename = "review.begin")]
     ReviewBegin(ReviewBeginParams),
     #[serde(rename = "review.status")]
@@ -190,12 +190,6 @@ pub struct CommitParams {
     pub session_id: String,
     #[serde(default)]
     pub checkpoint: Option<String>,
-    /// Pre-declared conflict policy: publications by sibling sessions may be
-    /// overridden by this session's version without a prior sync, resolved
-    /// inside the publish-lock window. Only digest-endorsed sibling content
-    /// qualifies — changes made outside deltabox still fail closed.
-    #[serde(default)]
-    pub ours: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -540,31 +534,57 @@ pub struct DiffResult {
     pub changes: Vec<Change>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncParams {
-    pub session_id: String,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeStrategy {
+    /// Line-level 3-way text merge (base vs ours vs theirs). Disjoint edits
+    /// merge cleanly; overlapping edits write conflict markers into the file
+    /// in the private workspace. Non-text/structural conflicts fail closed.
+    #[default]
+    #[serde(rename = "3way")]
+    ThreeWay,
+    /// Keep this session's version for contested paths and advance baseline
+    /// over digest-endorsed sibling publications.
+    Ours,
+    /// Adopt the host's digest-endorsed sibling version into this session's
+    /// private workspace and advance baseline.
+    Theirs,
 }
 
-/// One path where this session's pending work collides with a sibling's
-/// publication. `theirs` names the materialized copy of the current host
-/// content inside the session view (absent when the sibling deleted it).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncConflict {
+pub struct MergeParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub strategy: MergeStrategy,
+    /// Optional path filter for contested files. Empty merges all contested
+    /// sibling paths.
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+/// One contested path that could not be automatically resolved by `session.merge`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeConflict {
     pub path: String,
     pub host_kind: crate::changeset::ChangeKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub theirs: Option<String>,
+    /// True when `3way` wrote standard conflict markers (`<<<<<<< ours` /
+    /// `=======` / `>>>>>>> theirs`) directly into the file inside the private
+    /// workspace. False for binary, oversized, or structural conflicts.
+    #[serde(default)]
+    pub markers_written: bool,
 }
 
-/// Result of session.sync: the loser's one-command path back into the game.
-/// Baseline advances over sibling publications; contested paths get their
-/// `theirs` material; `stale_paths` are sibling-changed paths this session
-/// never touched (its view of them is outdated but nothing blocks commit).
+/// Result of `session.merge`: integrates sibling publications into the
+/// session's private workspace without touching the host project.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncResult {
+pub struct MergeResult {
     pub folded_publications: u64,
-    pub stale_paths: Vec<String>,
-    pub conflicts: Vec<SyncConflict>,
+    /// Uncontested sibling-changed paths updated in the private workspace.
+    pub updated: Vec<String>,
+    /// Contested paths cleanly resolved by the selected merge strategy.
+    pub merged: Vec<String>,
+    /// Contested paths that still require manual resolution before commit.
+    pub conflicts: Vec<MergeConflict>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

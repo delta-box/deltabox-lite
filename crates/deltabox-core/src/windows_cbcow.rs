@@ -326,8 +326,6 @@ impl Manager {
     }
     pub fn commit(&self,p:CommitParams)->Result<CommitResult> {
         let id=p.session_id.clone();
-        // `ours` endorses sibling cbcow-private publications; copy-private
-        // ignores it, as on Unix.
         if let Some(mut session)=self.copy_session(&id)? {return session.commit(p.checkpoint);}
         self.call(&id,Method::ChangesCommit(p))
     }
@@ -336,11 +334,12 @@ impl Manager {
         if let Some(mut session)=self.copy_session(&id)? {return session.abort(p.checkpoint);}
         self.call(&id,Method::ChangesAbort(p))
     }
-    pub fn sync(&self,id:&str)->Result<SyncResult> {
-        if self.manifest(id)?.fs_mode==FilesystemMode::CopyPrivate {
-            return Err(Error::Unsupported("session.sync requires a cbcow-private session".into()));
+    pub fn merge(&self,p:MergeParams)->Result<MergeResult> {
+        let id=p.session_id.clone();
+        if self.manifest(&id)?.fs_mode==FilesystemMode::CopyPrivate {
+            return Err(Error::Unsupported("session.merge requires a cbcow-private session".into()));
         }
-        self.call(id,Method::SessionSync(SyncParams {session_id:id.into()}))
+        self.call(&id,Method::SessionMerge(p))
     }
     pub fn begin_review(&self,p:ReviewBeginParams)->Result<ActiveReview> {
         let id=p.session_id.clone();

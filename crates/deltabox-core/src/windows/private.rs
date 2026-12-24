@@ -4,7 +4,7 @@ use super::engine::{copy_tree_durable, remove, write_json_durable, Engine, Manif
 use super::helper::lock;
 use crate::changeset::{Change, ChangeKind};
 use crate::error::{ConflictReport, PathConflict};
-use crate::protocol::{SyncConflict, SyncResult};
+use crate::protocol::{MergeConflict, MergeParams, MergeResult, MergeStrategy};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -300,7 +300,6 @@ pub(super) fn publish(
     next: &Manifest,
     changes: &[Change],
     stage: &Path,
-    ours: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<u64> {
     let parent = state.parent().unwrap();
@@ -311,13 +310,8 @@ pub(super) fn publish(
     let mut baseline: Baseline = read_json(&state.join("baseline.json"))?;
     let publications = history(parent)?;
     let folded = publications.len().saturating_sub(baseline.seen) as u64;
-    let endorsed = latest(&publications);
     let host = scan(&manifest.source)?;
-    let paths: BTreeSet<_> = changes
-        .iter()
-        .filter(|c| !is_draft(&c.path))
-        .map(|c| key(&c.path))
-        .collect();
+    let paths: BTreeSet<_> = changes.iter().map(|c| key(&c.path)).collect();
     let mut validate = paths.clone();
     for path in &paths {
         // Deleting/replacing a directory must not erase unobserved children.
@@ -337,10 +331,7 @@ pub(super) fn publish(
     }
     let conflicts: Vec<_> = validate
         .iter()
-        .filter(|p| {
-            let (before, current) = (baseline.entries.get(*p), host.get(*p));
-            before != current && !(ours && endorsed.get(*p).is_some_and(|v| v.as_ref() == current))
-        })
+        .filter(|p| baseline.entries.get(*p) != host.get(*p))
         .map(|p| PathConflict {
             path: p.replace('\\', "/"),
             host_change: kind(baseline.entries.get(p), host.get(p)),
@@ -369,7 +360,7 @@ pub(super) fn publish(
         .cloned()
         .collect();
     let mut operations = Vec::new();
-    for change in changes.iter().filter(|c| !is_draft(&c.path)) {
+    for change in changes {
         let path = key(&change.path);
         if structural.iter().any(|p| p != &path && under(&path, p)) {
             continue;
@@ -474,7 +465,12 @@ pub(super) fn publish(
     Ok(folded)
 }
 
-pub(super) fn sync(engine: &mut Engine, changes: &[Change]) -> Result<SyncResult> {
+pub(super) fn merge(
+    engine: &mut Engine,
+    changes: &[Change],
+    base_stage: &Path,
+    params: &MergeParams,
+) -> Result<MergeResult> {
     let parent = engine.state.parent().unwrap().to_path_buf();
     let _publish = lock(&parent.join("publish.lock"), Duration::from_secs(660))?;
     recover_locked(&parent)?;
@@ -482,16 +478,17 @@ pub(super) fn sync(engine: &mut Engine, changes: &[Change]) -> Result<SyncResult
     let publications = history(&parent)?;
     let updates = latest(&publications[baseline.seen.min(publications.len())..]);
     let host = scan(&engine.manifest.source)?;
-    let mine: BTreeSet<_> = changes
-        .iter()
-        .filter(|c| !is_draft(&c.path))
-        .map(|c| key(&c.path))
-        .collect();
-    let mut result = SyncResult {
+    let mine: BTreeSet<_> = changes.iter().map(|c| key(&c.path)).collect();
+    let filter: Option<BTreeSet<String>> = (!params.paths.is_empty())
+        .then(|| params.paths.iter().map(|p| key(p)).collect());
+    let mut result = MergeResult {
         folded_publications: publications.len().saturating_sub(baseline.seen) as u64,
-        stale_paths: Vec::new(),
+        updated: Vec::new(),
+        merged: Vec::new(),
         conflicts: Vec::new(),
     };
+    let mut has_unresolved = false;
+
     for (path, value) in updates {
         // Sibling endorsement never blesses a subsequent external edit.
         if value.as_ref() != host.get(&path) {
@@ -501,31 +498,130 @@ pub(super) fn sync(engine: &mut Engine, changes: &[Change]) -> Result<SyncResult
         if before == value.as_ref() {
             continue;
         }
-        if mine.iter().any(|p| under(p, &path) || under(&path, p)) {
-            let theirs = if value.as_ref().is_some_and(|f| !f.directory) {
-                let draft = format!("{path}.deltabox-theirs");
-                let bytes = fs::read(engine.manifest.source.join(&path))?;
-                engine
-                    .write_draft(&draft, &bytes)?
-                    .then(|| draft.replace('\\', "/"))
+        let slash_path = path.replace('\\', "/");
+        let host_change = kind(before, value.as_ref());
+
+        if !mine.iter().any(|p| under(p, &path) || under(&path, p)) {
+            if let Some(live_root) = &engine.manifest.live {
+                let live_path = live_root.join(&path);
+                if let Some(fp) = &value {
+                    if !fp.directory {
+                        if let Some(parent_dir) = live_path.parent() {
+                            fs::create_dir_all(parent_dir)?;
+                        }
+                        fs::write(&live_path, fs::read(engine.manifest.source.join(&path))?)?;
+                    }
+                } else if live_path.exists() {
+                    let _ = remove(&live_path);
+                }
+            }
+            if let Some(value) = value {
+                baseline.entries.insert(path, value);
             } else {
-                None
-            };
-            result.conflicts.push(SyncConflict {
-                path: path.replace('\\', "/"),
-                host_kind: kind(before, value.as_ref()),
-                theirs,
-            });
-        } else {
-            result.stale_paths.push(path.replace('\\', "/"));
+                baseline.entries.remove(&path);
+            }
+            result.updated.push(slash_path);
+            continue;
         }
-        if let Some(value) = value {
-            baseline.entries.insert(path, value);
-        } else {
-            baseline.entries.remove(&path);
+
+        if let Some(ref set) = filter {
+            if !set.contains(&path) {
+                has_unresolved = true;
+                continue;
+            }
+        }
+
+        let host_is_file = value.as_ref().is_some_and(|f| !f.directory);
+        match params.strategy {
+            MergeStrategy::Ours => {
+                if let Some(value) = value {
+                    baseline.entries.insert(path, value);
+                } else {
+                    baseline.entries.remove(&path);
+                }
+                result.merged.push(slash_path);
+            }
+            MergeStrategy::Theirs => {
+                if host_is_file {
+                    let bytes = fs::read(engine.manifest.source.join(&path))?;
+                    let _ = engine.write_draft(&path, &bytes)?;
+                } else if let Some(live_root) = &engine.manifest.live {
+                    let live_path = live_root.join(&path);
+                    if live_path.exists() {
+                        let _ = remove(&live_path);
+                    }
+                }
+                if let Some(value) = value {
+                    baseline.entries.insert(path, value);
+                } else {
+                    baseline.entries.remove(&path);
+                }
+                result.merged.push(slash_path);
+            }
+            MergeStrategy::ThreeWay => {
+                let live_path = engine
+                    .manifest
+                    .live
+                    .as_ref()
+                    .map(|root| root.join(&path));
+                let live_is_file = live_path
+                    .as_ref()
+                    .and_then(|p| fs::symlink_metadata(p).ok())
+                    .is_some_and(|m| m.file_type().is_file());
+                let base_path = base_stage.join(&path);
+                let base_bytes = match fs::symlink_metadata(&base_path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+                    Ok(m) if m.file_type().is_file() => Some(fs::read(&base_path)?),
+                    _ => None,
+                };
+                if host_is_file && live_is_file {
+                    if let (Some(base_bytes), Some(live_path)) = (base_bytes, live_path) {
+                        let ours_bytes = fs::read(&live_path)?;
+                        let theirs_bytes = fs::read(engine.manifest.source.join(&path))?;
+                        match crate::merge::merge_bytes(
+                            &base_bytes,
+                            &ours_bytes,
+                            &theirs_bytes,
+                            crate::merge::DEFAULT_OURS_LABEL,
+                            crate::merge::DEFAULT_THEIRS_LABEL,
+                        ) {
+                            Ok(crate::merge::MergeOutcome::Clean(bytes)) => {
+                                let _ = engine.write_draft(&path, &bytes)?;
+                                if let Some(value) = value {
+                                    baseline.entries.insert(path, value);
+                                }
+                                result.merged.push(slash_path);
+                                continue;
+                            }
+                            Ok(crate::merge::MergeOutcome::Conflict(marked)) => {
+                                let _ = engine.write_draft(&path, &marked)?;
+                                if let Some(value) = value {
+                                    baseline.entries.insert(path, value);
+                                }
+                                result.conflicts.push(MergeConflict {
+                                    path: slash_path,
+                                    host_kind: host_change,
+                                    markers_written: true,
+                                });
+                                continue;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                has_unresolved = true;
+                result.conflicts.push(MergeConflict {
+                    path: slash_path,
+                    host_kind: host_change,
+                    markers_written: false,
+                });
+            }
         }
     }
-    baseline.seen = publications.len();
+
+    if !has_unresolved {
+        baseline.seen = publications.len();
+    }
     write_json_durable(
         &engine.state.join("baseline.json"),
         &baseline,

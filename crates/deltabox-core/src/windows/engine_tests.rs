@@ -134,7 +134,7 @@ fn private_writes_abort_and_commit_stay_isolated_across_restarts() {
     assert_eq!(fs::read(f.live("a")).unwrap(), b"old");
     assert!(!f.live("new.txt").exists());
     f.write("a", 0, b"new");
-    let (_, applied, _) = f.engine.commit_private(None, false).unwrap();
+    let (_, applied, _) = f.engine.commit_private(None).unwrap();
     assert_eq!(applied, 1);
     assert_eq!(fs::read(f.source("a")).unwrap(), b"new");
     f.write("a", 0, b"bad");
@@ -165,7 +165,7 @@ fn private_disjoint_commits_preserve_sibling_work_and_overlap_conflicts() {
     f.write("dir\\a", 0, b"one");
     sibling.write_draft("dir\\b", b"two").unwrap();
     f.engine.commit(None).unwrap();
-    let (_, _, folded) = sibling.commit_private(None, false).unwrap();
+    let (_, _, folded) = sibling.commit_private(None).unwrap();
     assert_eq!(folded, 1);
     assert_eq!(fs::read(f.source("dir/a")).unwrap(), b"one");
     assert_eq!(fs::read(f.source("dir/b")).unwrap(), b"two");
@@ -177,42 +177,62 @@ fn private_disjoint_commits_preserve_sibling_work_and_overlap_conflicts() {
 }
 
 #[test]
-fn private_sync_materializes_rollbackable_drafts_and_never_publishes_them() {
-    let mut f = Fixture::private(&[("a", b"old"), ("b", b"old")]);
+fn private_merge_3way_updates_uncontested_and_marks_conflicts() {
+    let mut f = Fixture::private(&[("a", b"old\n"), ("b", b"old\n")]);
     let mut sibling = f.sibling();
-    sibling.write_draft("a", b"theirs").unwrap();
-    sibling.write_draft("b", b"stale").unwrap();
+    sibling.write_draft("a", b"theirs\n").unwrap();
+    sibling.write_draft("b", b"stale\n").unwrap();
     sibling.commit(None).unwrap();
-    f.write("a", 0, b"our");
-    let sync = f.engine.sync().unwrap();
-    assert_eq!(sync.folded_publications, 1);
-    assert_eq!(sync.stale_paths, ["b"]);
-    assert_eq!(sync.conflicts.len(), 1);
-    assert_eq!(
-        sync.conflicts[0].theirs.as_deref(),
-        Some("a.deltabox-theirs")
-    );
-    assert_eq!(fs::read(f.live("a.deltabox-theirs")).unwrap(), b"theirs");
+    f.write("a", 0, b"our\n");
+    let merged = f
+        .engine
+        .merge(&crate::protocol::MergeParams {
+            session_id: "test".into(),
+            strategy: crate::protocol::MergeStrategy::ThreeWay,
+            paths: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(merged.folded_publications, 1);
+    assert_eq!(merged.updated, ["b"]);
+    assert_eq!(merged.conflicts.len(), 1);
+    assert!(merged.conflicts[0].markers_written);
+    assert_eq!(fs::read(f.live("b")).unwrap(), b"stale\n");
+    f.write("a", 0, b"resolved\n");
     f.engine.commit(None).unwrap();
-    assert_eq!(fs::read(f.source("a")).unwrap(), b"our");
-    assert_eq!(fs::read(f.source("b")).unwrap(), b"stale");
-    assert!(!f.source("a.deltabox-theirs").exists());
-    assert_eq!(f.engine.sync().unwrap().folded_publications, 0);
+    assert_eq!(fs::read(f.source("a")).unwrap(), b"resolved\n");
+    assert_eq!(fs::read(f.source("b")).unwrap(), b"stale\n");
 }
 
 #[test]
-fn private_ours_accepts_only_endorsed_sibling_content() {
+fn private_merge_ours_accepts_only_endorsed_sibling_content() {
     let mut f = Fixture::private(&[("a", b"old")]);
     let mut sibling = f.sibling();
     sibling.write_draft("a", b"sibling").unwrap();
     sibling.commit(None).unwrap();
     f.write("a", 0, b"our");
-    f.engine.commit_private(None, true).unwrap();
+    let merged = f
+        .engine
+        .merge(&crate::protocol::MergeParams {
+            session_id: "test".into(),
+            strategy: crate::protocol::MergeStrategy::Ours,
+            paths: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(merged.merged, ["a"]);
+    f.engine.commit_private(None).unwrap();
     assert_eq!(fs::read(f.source("a")).unwrap(), b"our");
     fs::write(f.source("a"), b"external").unwrap();
     f.write("a", 0, b"bad");
+    let _ = f
+        .engine
+        .merge(&crate::protocol::MergeParams {
+            session_id: "test".into(),
+            strategy: crate::protocol::MergeStrategy::Ours,
+            paths: Vec::new(),
+        })
+        .unwrap();
     assert!(matches!(
-        f.engine.commit_private(None, true),
+        f.engine.commit_private(None),
         Err(crate::Error::ProjectConflict(_))
     ));
     assert_eq!(fs::read(f.source("a")).unwrap(), b"external");
@@ -286,20 +306,6 @@ fn private_directory_rename_checks_descendants_and_publishes_only_its_subtree() 
     assert!(!f.source("dir").exists());
     assert_eq!(fs::read(f.source("moved/a")).unwrap(), b"old");
     assert_eq!(fs::read(f.source("unrelated")).unwrap(), b"external");
-}
-
-#[test]
-fn private_drafts_inside_new_directories_never_cross_the_host_boundary() {
-    let mut f = Fixture::private(&[]);
-    let record = f.engine.prepare(CREATE, "new", "", 0, 0).unwrap();
-    fs::create_dir(f.live("new")).unwrap();
-    f.engine.finish(record, 0).unwrap();
-    f.create("new\\file", b"publish");
-    f.create("new\\file.deltabox-theirs", b"keep private");
-    f.engine.commit(None).unwrap();
-    assert_eq!(fs::read(f.source("new/file")).unwrap(), b"publish");
-    assert!(!f.source("new/file.deltabox-theirs").exists());
-    assert!(f.live("new/file.deltabox-theirs").exists());
 }
 
 #[test]

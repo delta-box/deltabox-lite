@@ -1178,7 +1178,7 @@ impl Engine {
     pub fn commit(&mut self, target: Option<&str>) -> Result<(String, usize)> {
         if self.manifest.fs_mode == FilesystemMode::CbcowPrivate {
             return self
-                .commit_private(target, false)
+                .commit_private(target)
                 .map(|(id, applied, _)| (id, applied));
         }
         self.accept(target)
@@ -1202,11 +1202,7 @@ impl Engine {
         Ok((target, applied))
     }
 
-    pub fn commit_private(
-        &mut self,
-        target: Option<&str>,
-        ours: bool,
-    ) -> Result<(String, usize, u64)> {
+    pub fn commit_private(&mut self, target: Option<&str>) -> Result<(String, usize, u64)> {
         self.boundary()?;
         let target = match target {
             Some(id) => id.to_owned(),
@@ -1230,20 +1226,12 @@ impl Engine {
                 &next,
                 &changes,
                 &stage,
-                ours,
                 &|| Ok(()),
             )?;
             self.manifest = next;
             self.records.retain(|r| r.id > cursor);
             self.prune_preimages()?;
-            Ok((
-                target,
-                changes
-                    .iter()
-                    .filter(|c| !super::private::is_draft(&c.path))
-                    .count(),
-                folded,
-            ))
+            Ok((target, changes.len(), folded))
         })();
         // A failed recovery must keep its backups and block further mutations.
         if result.is_ok() || matches!(result, Err(Error::ProjectConflict(_))) {
@@ -1279,17 +1267,27 @@ impl Engine {
         Ok(())
     }
 
-    pub fn sync(&mut self) -> Result<crate::protocol::SyncResult> {
+    pub fn merge(
+        &mut self,
+        params: &crate::protocol::MergeParams,
+    ) -> Result<crate::protocol::MergeResult> {
         if self.manifest.fs_mode != FilesystemMode::CbcowPrivate {
             return Err(Error::Unsupported(
-                "session.sync requires a cbcow-private session".into(),
+                "session.merge requires a cbcow-private session".into(),
             ));
         }
         if self.poisoned {
             return Err(Error::Backend("journal recovery required".into()));
         }
         let changes = self.diff(None, None)?.changes;
-        let result = super::private::sync(self, &changes);
+        let base_stage = self.state.join(format!("merge-base-{}", uuid::Uuid::new_v4()));
+        let result = (|| {
+            if params.strategy == crate::protocol::MergeStrategy::ThreeWay {
+                self.materialize(0, &base_stage)?;
+            }
+            super::private::merge(self, &changes, &base_stage, params)
+        })();
+        let _ = remove(&base_stage);
         if result.is_err() && self.manifest.durable() {
             self.poisoned = true;
         }

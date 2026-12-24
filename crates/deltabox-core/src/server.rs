@@ -89,7 +89,7 @@ impl Server {
             Method::DiffList(p) => serde_json::to_value(self.manager.diff(p)?)?,
             Method::ChangesCommit(p) => serde_json::to_value(self.manager.commit(p)?)?,
             Method::ChangesAbort(p) => serde_json::to_value(self.manager.abort(p)?)?,
-            Method::SessionSync(p) => serde_json::to_value(self.manager.sync(&p.session_id)?)?,
+            Method::SessionMerge(p) => serde_json::to_value(self.manager.merge(p)?)?,
             Method::ReviewBegin(p) => serde_json::to_value(self.manager.begin_review(p)?)?,
             Method::ReviewStatus(p) => {
                 serde_json::to_value(self.manager.review_status(&p.session_id)?)?

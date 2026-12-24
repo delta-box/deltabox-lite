@@ -407,11 +407,11 @@ fn racing_commits_serialize_under_publish_lock() {
 }
 
 // Stage-3 north star: the losing session recovers with one sync — merges
-// against the materialized theirs copy and lands on the second attempt. The
-// private `.deltabox-theirs` draft must never leak into the real project, even
-// when the agent leaves it in place at commit time.
+// Overlapping sibling edits: commit rejects cleanly, `merge` writes
+// standard conflict markers into the private workspace without touching the
+// host, and resolving + committing lands cleanly.
 #[test]
-fn conflicting_session_recovers_via_sync_and_lands() {
+fn conflicting_session_recovers_via_merge_and_lands() {
     let env = SharedProject::new();
     let a = sid_of(&{
         let out = env.try_start("cbcow-private");
@@ -426,42 +426,43 @@ fn conflicting_session_recovers_via_sync_and_lands() {
     let project = env.project.path().to_str().unwrap().to_string();
     let run = |args: Vec<&str>| command(env.project.path(), env.state.path(), args);
 
-    assert_ok(&run(vec!["write", &a, "shared.txt", "--content", "a-version", "--project", &project]));
-    assert_ok(&run(vec!["write", &b, "shared.txt", "--content", "b-version", "--project", &project]));
+    assert_ok(&run(vec!["write", &a, "shared.txt", "--content", "a-version\n", "--project", &project]));
+    assert_ok(&run(vec!["write", &b, "shared.txt", "--content", "b-version\n", "--project", &project]));
     assert_ok(&run(vec!["write", &b, "b-only.txt", "--content", "from-b", "--project", &project]));
 
     assert_ok(&run(vec!["commit", &a, "--project", &project]));
     let rejected = run(vec!["commit", &b, "--project", &project]);
     assert!(!rejected.status.success());
 
-    let sync = run(vec!["sync", &b, "--project", &project]);
-    assert_ok(&sync);
-    let sync: Value = serde_json::from_slice(&sync.stdout).unwrap();
-    assert!(sync["folded_publications"].as_u64().unwrap() >= 1);
-    assert_eq!(sync["conflicts"][0]["path"], "shared.txt");
-    assert_eq!(sync["conflicts"][0]["theirs"], "shared.txt.deltabox-theirs");
+    let merge = run(vec!["merge", &b, "--project", &project]);
+    assert_ok(&merge);
+    let merge: Value = serde_json::from_slice(&merge.stdout).unwrap();
+    assert!(merge["folded_publications"].as_u64().unwrap() >= 1);
+    assert_eq!(merge["conflicts"][0]["path"], "shared.txt");
+    assert_eq!(merge["conflicts"][0]["markers_written"], true);
 
-    let theirs = run(vec!["read", &b, "shared.txt.deltabox-theirs", "--project", &project]);
-    assert_ok(&theirs);
+    let marked = run(vec!["read", &b, "shared.txt", "--project", &project]);
+    assert_ok(&marked);
+    assert_eq!(
+        String::from_utf8_lossy(&marked.stdout),
+        "<<<<<<< ours\nb-version\n=======\na-version\n>>>>>>> theirs\n"
+    );
+    // Host stays untouched until commit.
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join("shared.txt")).unwrap(),
+        "a-version\n"
+    );
 
-    assert_ok(&run(vec!["write", &b, "shared.txt", "--content", "merged: a-version + b-version", "--project", &project]));
-
-    // Commit with the draft still present: the tool, not the agent, is
-    // responsible for keeping `.deltabox-theirs` out of the host project.
+    assert_ok(&run(vec!["write", &b, "shared.txt", "--content", "merged: a-version + b-version\n", "--project", &project]));
     assert_ok(&run(vec!["commit", &b, "--project", &project]));
     assert_eq!(
         std::fs::read_to_string(env.project.path().join("shared.txt")).unwrap(),
-        "merged: a-version + b-version"
+        "merged: a-version + b-version\n"
     );
     assert_eq!(
         std::fs::read_to_string(env.project.path().join("b-only.txt")).unwrap(),
         "from-b"
     );
-    // The draft never crosses into the real project...
-    assert!(!env.project.path().join("shared.txt.deltabox-theirs").exists());
-    // ...yet stays in the private view: it was gated at the host boundary, not
-    // deleted from the session.
-    assert_ok(&run(vec!["read", &b, "shared.txt.deltabox-theirs", "--project", &project]));
 }
 
 // The multi-agent north star: disjoint private commits both land; an
@@ -996,21 +997,21 @@ fn private_commit_recovers_process_crash_boundaries() {
     }
 }
 
-// docs/protocol.md: session.sync requires cbcow-private. A through session
+// docs/protocol.md: session.merge requires cbcow-private. A through session
 // must be rejected outright -- a silent empty result would mask client bugs.
 #[test]
-fn sync_rejects_through_sessions() {
+fn merge_rejects_through_sessions() {
     let session = Session::start("cbcow-through");
-    let sync = session.run([
-        "sync",
+    let merge = session.run([
+        "merge",
         &session.id,
         "--project",
         session.project.path().to_str().unwrap(),
     ]);
-    assert!(!sync.status.success());
+    assert!(!merge.status.success());
     assert!(
-        String::from_utf8_lossy(&sync.stderr).contains("requires a cbcow-private session"),
-        "{sync:?}"
+        String::from_utf8_lossy(&merge.stderr).contains("requires a cbcow-private session"),
+        "{merge:?}"
     );
     session.stop();
 }
@@ -1193,14 +1194,14 @@ fn start_scan_excludes_publication() {
         "x"
     );
 
-    let sync = command(
+    let merge = command(
         env.project.path(),
         env.state.path(),
-        ["sync", &b, "--project", &project],
+        ["merge", &b, "--project", &project],
     );
-    assert_ok(&sync);
-    let sync: Value = serde_json::from_slice(&sync.stdout).unwrap();
-    assert_eq!(sync["folded_publications"], 1);
+    assert_ok(&merge);
+    let merge: Value = serde_json::from_slice(&merge.stdout).unwrap();
+    assert_eq!(merge["folded_publications"], 1);
 }
 
 // A start killed inside its scan window leaves its admission pin behind: a
@@ -1287,13 +1288,17 @@ fn killed_start_leaves_stoppable_admission_pin() {
     assert_ok(&env.try_start("cbcow-through"));
 }
 
-// commit --sync keeps the reject -> fold -> report recovery inside one
-// invocation: stdout carries the sync payload with the conflict list and
-// theirs locations, and the baseline is already refreshed, so a plain commit
-// right after lands without a separate sync round-trip.
+// Disjoint edits to the same text file auto-merge cleanly inside the private
+// workspace, uncontested sibling files are synced into the sandbox view, and
+// commit publishes the verified merged result.
 #[test]
-fn commit_sync_recovers_in_one_invocation() {
+fn merge_3way_auto_merges_disjoint_edits_and_updates_uncontested_files() {
     let env = SharedProject::new();
+    std::fs::write(
+        env.project.path().join("shared.txt"),
+        "line1\nline2\nline3\nline4\n",
+    )
+    .unwrap();
     let a = sid_of(&{
         let out = env.try_start("cbcow-private");
         assert_ok(&out);
@@ -1308,87 +1313,97 @@ fn commit_sync_recovers_in_one_invocation() {
     assert_ok(&command(
         env.project.path(),
         env.state.path(),
-        ["write", &a, "a.txt", "--content", "A-version", "--project", &project],
+        ["write", &a, "shared.txt", "--content", "LINE1_A\nline2\nline3\nline4\n", "--project", &project],
     ));
     assert_ok(&command(
         env.project.path(),
         env.state.path(),
-        ["write", &b, "a.txt", "--content", "B-version", "--project", &project],
+        ["write", &a, "a_only.txt", "--content", "from-a\n", "--project", &project],
+    ));
+    assert_ok(&command(
+        env.project.path(),
+        env.state.path(),
+        ["write", &b, "shared.txt", "--content", "line1\nline2\nline3\nLINE4_B\n", "--project", &project],
     ));
     assert_ok(&command(env.project.path(), env.state.path(), ["commit", &a, "--project", &project]));
 
     let out = command(
         env.project.path(),
         env.state.path(),
-        ["commit", &b, "--sync", "--project", &project],
-    );
-    assert!(!out.status.success());
-    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(payload["committed"], false);
-    assert_eq!(payload["folded_publications"], 1);
-    assert_eq!(payload["conflicts"][0]["path"], "a.txt");
-    assert_eq!(payload["conflicts"][0]["theirs"], "a.txt.deltabox-theirs");
-
-    assert_ok(&command(env.project.path(), env.state.path(), ["commit", &b, "--project", &project]));
-    assert_eq!(
-        std::fs::read_to_string(env.project.path().join("a.txt")).unwrap(),
-        "B-version"
-    );
-    assert!(!env.project.path().join("a.txt.deltabox-theirs").exists());
-}
-
-// commit --sync --ours automates the whole recovery: fold, keep the session's
-// version, and recommit inside the same invocation, reporting how many sync
-// retries it took.
-#[test]
-fn commit_sync_ours_lands_in_one_invocation() {
-    let env = SharedProject::new();
-    let a = sid_of(&{
-        let out = env.try_start("cbcow-private");
-        assert_ok(&out);
-        out
-    });
-    let b = sid_of(&{
-        let out = env.try_start("cbcow-private");
-        assert_ok(&out);
-        out
-    });
-    let project = env.project.path().to_str().unwrap().to_string();
-    assert_ok(&command(
-        env.project.path(),
-        env.state.path(),
-        ["write", &a, "a.txt", "--content", "A-version", "--project", &project],
-    ));
-    assert_ok(&command(
-        env.project.path(),
-        env.state.path(),
-        ["write", &b, "a.txt", "--content", "B-version", "--project", &project],
-    ));
-    assert_ok(&command(env.project.path(), env.state.path(), ["commit", &a, "--project", &project]));
-
-    let out = command(
-        env.project.path(),
-        env.state.path(),
-        ["commit", &b, "--sync", "--ours", "--project", &project],
+        ["merge", &b, "--project", &project],
     );
     assert_ok(&out);
     let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
-    // In-lock ours: the commit resolves the sibling publication inside its
-    // own publish-lock window, so no CLI-level sync retry happens at all.
-    assert!(payload.get("sync_retries").is_none(), "{payload}");
     assert_eq!(payload["folded_publications"], 1);
+    assert_eq!(payload["updated"], serde_json::json!(["a_only.txt"]));
+    assert_eq!(payload["merged"], serde_json::json!(["shared.txt"]));
+    assert_eq!(payload["conflicts"], serde_json::json!([]));
+
+    // Sandbox B sees both the merged file and A's uncontested file before commit.
+    let read_shared = command(env.project.path(), env.state.path(), ["read", &b, "shared.txt", "--project", &project]);
+    assert_ok(&read_shared);
+    assert_eq!(String::from_utf8_lossy(&read_shared.stdout), "LINE1_A\nline2\nline3\nLINE4_B\n");
+    let read_other = command(env.project.path(), env.state.path(), ["read", &b, "a_only.txt", "--project", &project]);
+    assert_ok(&read_other);
+    assert_eq!(String::from_utf8_lossy(&read_other.stdout), "from-a\n");
+
+    // Host still has A's version until B commits.
     assert_eq!(
-        std::fs::read_to_string(env.project.path().join("a.txt")).unwrap(),
-        "B-version"
+        std::fs::read_to_string(env.project.path().join("shared.txt")).unwrap(),
+        "LINE1_A\nline2\nline3\nline4\n"
     );
-    assert!(!env.project.path().join("a.txt.deltabox-theirs").exists());
+
+    assert_ok(&command(env.project.path(), env.state.path(), ["commit", &b, "--project", &project]));
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join("shared.txt")).unwrap(),
+        "LINE1_A\nline2\nline3\nLINE4_B\n"
+    );
 }
 
-// The ours policy only overrides digest-endorsed sibling publications: a
-// change made outside deltabox has no publog digest and must keep failing
-// closed, even with --sync --ours.
+// Explicit merge strategies: `--strategy ours` keeps B's version, `--strategy theirs`
+// adopts A's version, and `--path` filters which contested path is resolved.
 #[test]
-fn commit_ours_never_overrides_strangers() {
+fn merge_strategy_ours_and_theirs_resolve_conflicts() {
+    let env = SharedProject::new();
+    let a = sid_of(&{
+        let out = env.try_start("cbcow-private");
+        assert_ok(&out);
+        out
+    });
+    let b = sid_of(&{
+        let out = env.try_start("cbcow-private");
+        assert_ok(&out);
+        out
+    });
+    let project = env.project.path().to_str().unwrap().to_string();
+    assert_ok(&command(env.project.path(), env.state.path(), ["write", &a, "keep_ours.txt", "--content", "A-ours", "--project", &project]));
+    assert_ok(&command(env.project.path(), env.state.path(), ["write", &a, "take_theirs.txt", "--content", "A-theirs", "--project", &project]));
+    assert_ok(&command(env.project.path(), env.state.path(), ["write", &b, "keep_ours.txt", "--content", "B-ours", "--project", &project]));
+    assert_ok(&command(env.project.path(), env.state.path(), ["write", &b, "take_theirs.txt", "--content", "B-theirs", "--project", &project]));
+    assert_ok(&command(env.project.path(), env.state.path(), ["commit", &a, "--project", &project]));
+
+    let m1 = command(
+        env.project.path(),
+        env.state.path(),
+        ["merge", &b, "--strategy", "ours", "--path", "keep_ours.txt", "--project", &project],
+    );
+    assert_ok(&m1);
+    let m2 = command(
+        env.project.path(),
+        env.state.path(),
+        ["merge", &b, "--strategy", "theirs", "--path", "take_theirs.txt", "--project", &project],
+    );
+    assert_ok(&m2);
+
+    assert_ok(&command(env.project.path(), env.state.path(), ["commit", &b, "--project", &project]));
+    assert_eq!(std::fs::read_to_string(env.project.path().join("keep_ours.txt")).unwrap(), "B-ours");
+    assert_eq!(std::fs::read_to_string(env.project.path().join("take_theirs.txt")).unwrap(), "A-theirs");
+}
+
+// External (non-deltabox) host edits have no publog digest and must never be
+// endorsed by `merge`, regardless of strategy.
+#[test]
+fn merge_never_endorses_stranger_edits() {
     let env = SharedProject::new();
     let s = sid_of(&{
         let out = env.try_start("cbcow-private");
@@ -1403,25 +1418,25 @@ fn commit_ours_never_overrides_strangers() {
     ));
     std::fs::write(env.project.path().join("a.txt"), "stranger-version").unwrap();
 
-    let out = command(
+    assert_ok(&command(
         env.project.path(),
         env.state.path(),
-        ["commit", &s, "--sync", "--ours", "--project", &project],
-    );
-    assert!(!out.status.success(), "ours overrode a stranger change");
+        ["merge", &s, "--strategy", "ours", "--project", &project],
+    ));
+    let out = command(env.project.path(), env.state.path(), ["commit", &s, "--project", &project]);
+    assert!(!out.status.success(), "merge endorsed a stranger change");
     assert_eq!(
         std::fs::read_to_string(env.project.path().join("a.txt")).unwrap(),
         "stranger-version"
     );
 }
 
-// Raising the digest cap widens in-lock ours coverage: a mid-sized file
-// (above the old 4 MiB cap, below the current one) published by a sibling is
-// digest-endorsed, so --sync --ours resolves the conflict inside the lock
-// instead of failing closed as an unendorsed change.
+// Binary conflicts fail closed in `3way` (leaving the workspace file intact
+// and unendorsed) and can be explicitly resolved with `--strategy ours`.
 #[test]
-fn commit_ours_covers_midsized_files() {
+fn merge_binary_conflict_fails_closed_until_explicit_strategy() {
     let env = SharedProject::new();
+    std::fs::write(env.project.path().join("blob.bin"), b"\x00base\x01").unwrap();
     let a = sid_of(&{
         let out = env.try_start("cbcow-private");
         assert_ok(&out);
@@ -1433,26 +1448,21 @@ fn commit_ours_covers_midsized_files() {
         out
     });
     let project = env.project.path().to_str().unwrap().to_string();
-    for (sid, fill) in [(&a, "a"), (&b, "b")] {
-        let script = format!(
-            "yes {fill} 2>/dev/null | head -c 6291456 > big.bin"
-        );
-        let out = command(
-            env.project.path(),
-            env.state.path(),
-            ["exec", sid, "--project", &project, "--", "/bin/sh", "-c", &script],
-        );
-        assert_ok(&out);
-    }
+    assert_ok(&command(env.project.path(), env.state.path(), ["write", &a, "blob.bin", "--content-base64", "AGFhYQE=", "--project", &project]));
+    assert_ok(&command(env.project.path(), env.state.path(), ["write", &b, "blob.bin", "--content-base64", "AGJiYgE=", "--project", &project]));
     assert_ok(&command(env.project.path(), env.state.path(), ["commit", &a, "--project", &project]));
 
-    let out = command(
-        env.project.path(),
-        env.state.path(),
-        ["commit", &b, "--sync", "--ours", "--project", &project],
-    );
-    assert_ok(&out);
-    let host = std::fs::read(env.project.path().join("big.bin")).unwrap();
-    assert_eq!(host.len(), 6291456);
-    assert_eq!(&host[..2], b"b\n");
+    let m = command(env.project.path(), env.state.path(), ["merge", &b, "--project", &project]);
+    assert_ok(&m);
+    let payload: Value = serde_json::from_slice(&m.stdout).unwrap();
+    assert_eq!(payload["conflicts"][0]["path"], "blob.bin");
+    assert_eq!(payload["conflicts"][0]["markers_written"], false);
+    // Still blocked on commit because the binary conflict was not resolved.
+    let blocked = command(env.project.path(), env.state.path(), ["commit", &b, "--project", &project]);
+    assert!(!blocked.status.success());
+
+    // Explicit `--strategy ours` resolves and allows commit.
+    assert_ok(&command(env.project.path(), env.state.path(), ["merge", &b, "--strategy", "ours", "--project", &project]));
+    assert_ok(&command(env.project.path(), env.state.path(), ["commit", &b, "--project", &project]));
+    assert_eq!(std::fs::read(env.project.path().join("blob.bin")).unwrap(), b"\x00bbb\x01");
 }

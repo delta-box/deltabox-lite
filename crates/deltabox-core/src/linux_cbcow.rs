@@ -836,39 +836,13 @@ impl Manager {
             }
         }
         let status = self.engine_status(record)?;
-        // `.deltabox-theirs` drafts stay in the private engine view — the agent
-        // merges against them — but must never cross into the host project.
-        // Filtering the publish set here keeps them out of the staged tree, the
-        // host application, and the publog in one move; the engine commit below
-        // still retains them for the session, so abort/undo are unaffected.
-        let publish_changes: Vec<_> = changes
-            .iter()
-            .filter(|change| crate::publog::is_publishable(&change.path))
-            .cloned()
-            .collect();
-        // Pre-declared `ours` policy: contested paths whose current host
-        // content is digest-endorsed by the publog are sibling publications
-        // and may be overridden without a prior sync, inside this same lock
-        // window. The endorsement set is built from the log, never from the
-        // host tree, so stranger changes keep failing validation closed.
-        let endorsed = if params.ours {
-            let mut endorsed = std::collections::BTreeMap::new();
-            for entry in crate::publog::entries_since(&self.project, 0)? {
-                for (path, digest) in entry.digests {
-                    endorsed.insert(path, digest);
-                }
-            }
-            Some(endorsed)
-        } else {
-            None
-        };
         let mut publication = Publication::prepare(
             &store,
             &self.project,
             &record.source,
             &accepted,
-            &publish_changes,
-            endorsed.as_ref(),
+            &changes,
+            None,
             status.accepted_checkpoint,
             frozen_checkpoint,
             strict,
@@ -924,89 +898,218 @@ impl Manager {
         })
     }
 
-    pub fn sync(&self, session_id: &str) -> Result<crate::protocol::SyncResult> {
-        let _lock = self.lock(session_id)?;
-        let record = self.ensure_helper(session_id)?;
-        let empty = crate::protocol::SyncResult {
+    pub fn merge(
+        &self,
+        params: crate::protocol::MergeParams,
+    ) -> Result<crate::protocol::MergeResult> {
+        let _lock = self.lock(&params.session_id)?;
+        let record = self.ensure_helper(&params.session_id)?;
+        let empty = crate::protocol::MergeResult {
             folded_publications: 0,
-            stale_paths: Vec::new(),
+            updated: Vec::new(),
+            merged: Vec::new(),
             conflicts: Vec::new(),
         };
         if record.mode != crate::protocol::FilesystemMode::CbcowPrivate {
-            // Through mode has no private baseline: its view is the host.
-            // docs/protocol.md declares sync cbcow-private only, so reject
-            // loudly instead of masking misdirected client calls.
             return Err(Error::Unsupported(
-                "session.sync requires a cbcow-private session".into(),
+                "session.merge requires a cbcow-private session".into(),
             ));
         }
-        let store = self.store(session_id);
+        let store = self.store(&params.session_id);
         let _publish = Lock::acquire(&publish_lock_path(&self.project)?)?;
         let entries =
-            crate::publog::entries_since(&self.project, self.publog_seen(session_id))?;
+            crate::publog::entries_since(&self.project, self.publog_seen(&params.session_id))?;
         if entries.is_empty() {
             return Ok(empty);
         }
-        let mine: std::collections::BTreeSet<String> = self
-            .engine_changes(&record, None)?
-            .iter()
-            .map(|change| change.path.clone())
-            .collect();
-        let mut latest: std::collections::BTreeMap<String, crate::publog::PublogChange> =
+        let engine_changes = self.engine_changes(&record, None)?;
+        let change_by_path: std::collections::HashMap<&str, &deltafs_fuse::engine::Change> =
+            engine_changes
+                .iter()
+                .map(|c| (c.path.as_str(), c))
+                .collect();
+        let mut latest_changes: std::collections::BTreeMap<String, crate::publog::PublogChange> =
+            std::collections::BTreeMap::new();
+        let mut latest_digests: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
         for entry in &entries {
             for change in &entry.changes {
-                latest.insert(change.path.clone(), change.clone());
+                latest_changes.insert(change.path.clone(), change.clone());
+            }
+            for (path, digest) in &entry.digests {
+                latest_digests.insert(path.clone(), digest.clone());
             }
         }
+        let filter: Option<std::collections::BTreeSet<&str>> = (!params.paths.is_empty())
+            .then(|| params.paths.iter().map(String::as_str).collect());
+
         let strict = record.durability == DurabilityMode::Strict;
         let mut accepted =
             AcceptedIndex::open_with_durability(&store.join(ACCEPTED_INDEX), strict)?;
-        let mut stale_paths = Vec::new();
+        let mut updated = Vec::new();
+        let mut merged = Vec::new();
         let mut conflicts = Vec::new();
         let mut forward = Vec::new();
-        for (path, change) in &latest {
-            if !mine.contains(path) {
-                stale_paths.push(path.clone());
-                continue;
-            }
+        let mut has_unresolved = false;
+
+        for (path, change) in &latest_changes {
             let host_path = self.project.join(path);
-            // Materialize "theirs" through the mounted view so the copy is a
-            // routed, undo-tracked write like any other session edit.
-            let theirs = if host_path.is_file() {
-                let theirs_rel = format!("{path}{}", crate::publog::THEIRS_DRAFT_SUFFIX);
-                let target = record.mountpoint.join(&theirs_rel);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(target, fs::read(&host_path)?)?;
-                Some(theirs_rel)
+            let host_meta = fs::symlink_metadata(&host_path).ok();
+            let host_is_file = host_meta.as_ref().is_some_and(|m| m.file_type().is_file());
+            let host_digest = if host_is_file {
+                Some(crate::publog::file_digest(&host_path)?)
             } else {
                 None
             };
-            conflicts.push(crate::protocol::SyncConflict {
-                path: path.clone(),
-                host_kind: change.kind,
-                theirs,
-            });
-            forward.push(PublishChange {
+            let sibling_verified = if host_is_file {
+                host_digest
+                    .as_ref()
+                    .is_some_and(|d| latest_digests.get(path) == Some(d))
+            } else if change.kind == crate::changeset::ChangeKind::Deleted {
+                host_meta.is_none()
+            } else {
+                false
+            };
+
+            let publish_entry = PublishChange {
                 path: path.clone(),
                 kind: engine_kind(change.kind),
                 existed: change.existed,
                 namespace_changed: change.namespace_changed,
-            });
+            };
+
+            let Some(mine_change) = change_by_path.get(path.as_str()) else {
+                if sibling_verified {
+                    // Sync uncontested sibling change directly into backing
+                    // LIVE so the sandbox sees the integrated codebase without
+                    // marking the path pending in DeltaFS.
+                    let live_path = record.source.join(path);
+                    if change.kind == crate::changeset::ChangeKind::Deleted || !host_is_file {
+                        if let Ok(meta) = fs::symlink_metadata(&live_path) {
+                            if meta.file_type().is_dir() {
+                                fs::remove_dir_all(&live_path)?;
+                            } else {
+                                fs::remove_file(&live_path)?;
+                            }
+                        }
+                    } else {
+                        if let Some(parent) = live_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&live_path, fs::read(&host_path)?)?;
+                    }
+                    forward.push(publish_entry);
+                    updated.push(path.clone());
+                }
+                continue;
+            };
+
+            if let Some(ref set) = filter {
+                if !set.contains(path.as_str()) {
+                    has_unresolved = true;
+                    continue;
+                }
+            }
+
+            if !sibling_verified {
+                has_unresolved = true;
+                conflicts.push(crate::protocol::MergeConflict {
+                    path: path.clone(),
+                    host_kind: change.kind,
+                    markers_written: false,
+                });
+                continue;
+            }
+
+            let mount_path = record.mountpoint.join(path);
+            match params.strategy {
+                crate::protocol::MergeStrategy::Ours => {
+                    forward.push(publish_entry);
+                    merged.push(path.clone());
+                }
+                crate::protocol::MergeStrategy::Theirs => {
+                    if change.kind == crate::changeset::ChangeKind::Deleted || !host_is_file {
+                        if let Ok(meta) = fs::symlink_metadata(&mount_path) {
+                            if meta.file_type().is_dir() {
+                                fs::remove_dir_all(&mount_path)?;
+                            } else {
+                                fs::remove_file(&mount_path)?;
+                            }
+                        }
+                    } else {
+                        if let Some(parent) = mount_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&mount_path, fs::read(&host_path)?)?;
+                    }
+                    forward.push(publish_entry);
+                    merged.push(path.clone());
+                }
+                crate::protocol::MergeStrategy::ThreeWay => {
+                    let live_path = record.source.join(path);
+                    let live_is_file = mine_change.kind
+                        != deltafs_fuse::engine::ChangeKind::Deleted
+                        && fs::symlink_metadata(&live_path)
+                            .ok()
+                            .is_some_and(|m| m.file_type().is_file());
+                    let base_bytes =
+                        if mine_change.kind == deltafs_fuse::engine::ChangeKind::Added {
+                            Some(&[][..])
+                        } else {
+                            mine_change.old_bytes.as_deref()
+                        };
+                    if host_is_file && live_is_file {
+                        if let Some(base_bytes) = base_bytes {
+                            let ours_bytes = fs::read(&live_path)?;
+                            let theirs_bytes = fs::read(&host_path)?;
+                            match crate::merge::merge_bytes(
+                                base_bytes,
+                                &ours_bytes,
+                                &theirs_bytes,
+                                crate::merge::DEFAULT_OURS_LABEL,
+                                crate::merge::DEFAULT_THEIRS_LABEL,
+                            ) {
+                                Ok(crate::merge::MergeOutcome::Clean(bytes)) => {
+                                    fs::write(&mount_path, bytes)?;
+                                    forward.push(publish_entry);
+                                    merged.push(path.clone());
+                                    continue;
+                                }
+                                Ok(crate::merge::MergeOutcome::Conflict(marked)) => {
+                                    fs::write(&mount_path, marked)?;
+                                    forward.push(publish_entry);
+                                    conflicts.push(crate::protocol::MergeConflict {
+                                        path: path.clone(),
+                                        host_kind: change.kind,
+                                        markers_written: true,
+                                    });
+                                    continue;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    has_unresolved = true;
+                    conflicts.push(crate::protocol::MergeConflict {
+                        path: path.clone(),
+                        host_kind: change.kind,
+                        markers_written: false,
+                    });
+                }
+            }
         }
-        // Contested paths adopt the current host as their baseline: the agent
-        // merges against exactly this state, so the next commit validates
-        // against it instead of the pre-conflict past.
+
         if !forward.is_empty() {
             accepted.refresh(&self.project, &forward)?;
         }
-        let head = crate::publog::head_seq(&self.project)?;
-        fs::write(store.join("publog.seq"), format!("{head}\n"))?;
-        Ok(crate::protocol::SyncResult {
+        if !has_unresolved {
+            let head = crate::publog::head_seq(&self.project)?;
+            fs::write(store.join("publog.seq"), format!("{head}\n"))?;
+        }
+        Ok(crate::protocol::MergeResult {
             folded_publications: entries.len() as u64,
-            stale_paths,
+            updated,
+            merged,
             conflicts,
         })
     }
@@ -1077,7 +1180,6 @@ impl Manager {
         self.commit_locked(CommitParams {
             session_id: session_id.into(),
             checkpoint: None,
-            ours: false,
         })
     }
 

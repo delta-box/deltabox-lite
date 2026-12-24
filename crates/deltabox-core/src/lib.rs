@@ -33,6 +33,7 @@ pub mod journal;
 pub mod macos_cbcow;
 #[cfg(target_os = "macos")]
 mod macos_tree;
+pub mod merge;
 pub mod network;
 pub(crate) mod owner;
 pub mod pathmap;

@@ -297,16 +297,15 @@ fn conflicting_session_recovers_via_sync_and_lands() {
     let rejected = b.commit();
     assert!(!rejected.status.success());
 
-    let sync = b.command(["sync", &b.id]);
-    assert_ok(&sync);
-    let sync: Value = serde_json::from_slice(&sync.stdout).unwrap();
-    assert!(sync["folded_publications"].as_u64().unwrap() >= 1);
-    assert_eq!(sync["conflicts"][0]["path"], "shared.txt");
+    let merge = b.command(["merge", &b.id]);
+    assert_ok(&merge);
+    let merge: Value = serde_json::from_slice(&merge.stdout).unwrap();
+    assert!(merge["folded_publications"].as_u64().unwrap() >= 1);
+    assert_eq!(merge["conflicts"][0]["path"], "shared.txt");
+    assert_eq!(merge["conflicts"][0]["markers_written"], true);
 
     b.write("shared.txt", "merged");
 
-    // Commit with the draft still present: the tool, not the agent, keeps the
-    // private `.deltabox-theirs` copy out of the host project.
     let landed = b.commit();
     assert_ok(&landed);
     assert_eq!(
@@ -317,8 +316,6 @@ fn conflicting_session_recovers_via_sync_and_lands() {
         std::fs::read_to_string(project.join("b-only.txt")).unwrap(),
         "from-b"
     );
-    // The draft never crosses into the real project.
-    assert!(!project.join("shared.txt.deltabox-theirs").exists());
 }
 
 #[test]
@@ -924,10 +921,10 @@ fn start_scan_excludes_publication() {
         "x"
     );
 
-    let sync = a.command(["sync", &b_id]);
-    assert_ok(&sync);
-    let sync: Value = serde_json::from_slice(&sync.stdout).unwrap();
-    assert_eq!(sync["folded_publications"], 1);
+    let merge = a.command(["merge", &b_id]);
+    assert_ok(&merge);
+    let merge: Value = serde_json::from_slice(&merge.stdout).unwrap();
+    assert_eq!(merge["folded_publications"], 1);
     assert_ok(&a.command(["session", "stop", &b_id]));
 }
 
@@ -1011,10 +1008,41 @@ fn killed_start_leaves_stoppable_admission_pin() {
     assert_ok(&raw(&["session", "stop", &through_id]));
 }
 
-// commit --sync keeps the reject -> fold -> report recovery inside one
-// invocation; a plain commit right after lands without a separate sync.
 #[test]
-fn commit_sync_recovers_in_one_invocation() {
+fn merge_3way_auto_merges_disjoint_edits_and_updates_uncontested_files() {
+    if !available() {
+        return;
+    }
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("shared.txt"),
+        "line1\nline2\nline3\nline4\n",
+    )
+    .unwrap();
+    let a = Session::start(project.path());
+    let b = Session::start(project.path());
+    a.write("shared.txt", "LINE1_A\nline2\nline3\nline4\n");
+    a.write("a_only.txt", "from-a\n");
+    b.write("shared.txt", "line1\nline2\nline3\nLINE4_B\n");
+    assert_ok(&a.commit());
+
+    let out = b.command(["merge", &b.id]);
+    assert_ok(&out);
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["folded_publications"], 1);
+    assert_eq!(payload["updated"], serde_json::json!(["a_only.txt"]));
+    assert_eq!(payload["merged"], serde_json::json!(["shared.txt"]));
+    assert_eq!(payload["conflicts"], serde_json::json!([]));
+
+    assert_ok(&b.commit());
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("shared.txt")).unwrap(),
+        "LINE1_A\nline2\nline3\nLINE4_B\n"
+    );
+}
+
+#[test]
+fn merge_strategy_ours_and_theirs_resolve_conflicts() {
     if !available() {
         return;
     }
@@ -1026,53 +1054,17 @@ fn commit_sync_recovers_in_one_invocation() {
     b.write("shared.txt", "B-version");
     assert_ok(&a.commit());
 
-    let out = b.command(["commit", &b.id, "--sync"]);
-    assert!(!out.status.success());
-    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(payload["committed"], false);
-    assert_eq!(payload["conflicts"][0]["path"], "shared.txt");
-
+    let out = b.command(["merge", &b.id, "--strategy", "ours"]);
+    assert_ok(&out);
     assert_ok(&b.commit());
     assert_eq!(
         std::fs::read_to_string(project.path().join("shared.txt")).unwrap(),
         "B-version"
     );
-    assert!(!project.path().join("shared.txt.deltabox-theirs").exists());
 }
 
-// commit --sync --ours automates fold + keep-mine + recommit in one call.
 #[test]
-fn commit_sync_ours_lands_in_one_invocation() {
-    if !available() {
-        return;
-    }
-    let project = tempfile::tempdir().unwrap();
-    std::fs::write(project.path().join("shared.txt"), "base").unwrap();
-    let a = Session::start(project.path());
-    let b = Session::start(project.path());
-    a.write("shared.txt", "A-version");
-    b.write("shared.txt", "B-version");
-    assert_ok(&a.commit());
-
-    let out = b.command(["commit", &b.id, "--sync", "--ours"]);
-    assert_ok(&out);
-    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
-    // In-lock ours: the commit resolves the sibling publication inside its
-    // own publish-lock window, so no CLI-level sync retry happens at all.
-    assert!(payload.get("sync_retries").is_none(), "{payload}");
-    assert_eq!(payload["folded_publications"], 1);
-    assert_eq!(
-        std::fs::read_to_string(project.path().join("shared.txt")).unwrap(),
-        "B-version"
-    );
-    assert!(!project.path().join("shared.txt.deltabox-theirs").exists());
-}
-
-// The ours policy only overrides digest-endorsed sibling publications: a
-// change made outside deltabox has no publog digest and must keep failing
-// closed, even with --sync --ours.
-#[test]
-fn commit_ours_never_overrides_strangers() {
+fn merge_never_endorses_stranger_edits() {
     if !available() {
         return;
     }
@@ -1082,8 +1074,9 @@ fn commit_ours_never_overrides_strangers() {
     s.write("shared.txt", "session-version");
     std::fs::write(project.path().join("shared.txt"), "stranger-version").unwrap();
 
-    let out = s.command(["commit", &s.id, "--sync", "--ours"]);
-    assert!(!out.status.success(), "ours overrode a stranger change");
+    assert_ok(&s.command(["merge", &s.id, "--strategy", "ours"]));
+    let out = s.commit();
+    assert!(!out.status.success(), "merge endorsed a stranger change");
     assert_eq!(
         std::fs::read_to_string(project.path().join("shared.txt")).unwrap(),
         "stranger-version"

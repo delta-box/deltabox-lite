@@ -143,10 +143,11 @@ export interface NativeDiffResult {
   changes: NativeChange[]
 }
 
-export interface NativeSyncResult {
+export interface NativeMergeResult {
   folded_publications: number
-  stale_paths: string[]
-  conflicts: { path: string; host_kind: NativeChange['kind']; theirs?: string }[]
+  updated: string[]
+  merged: string[]
+  conflicts: { path: string; host_kind: NativeChange['kind']; markers_written: boolean }[]
 }
 
 export interface NativeCommitResult {
@@ -240,7 +241,11 @@ export interface NativeDeltaboxInstance {
   beginReview(sessionId: string, kind: 'task' | 'tool' | 'risky', label?: string): Promise<NativeActiveReview>
   reviewStatus(sessionId: string): Promise<NativeActiveReview | null>
   reviewDiff(sessionId: string): Promise<NativeDiffResult>
-  sync(sessionId: string): Promise<NativeSyncResult>
+  merge(
+    sessionId: string,
+    strategy?: '3way' | 'ours' | 'theirs',
+    paths?: string[],
+  ): Promise<NativeMergeResult>
   reviewCommit(sessionId: string): Promise<NativeCommitResult>
   reviewAbort(sessionId: string): Promise<NativeAbortResult>
   reviewSkip(sessionId: string): Promise<NativeActiveReview>
