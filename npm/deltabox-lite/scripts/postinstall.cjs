@@ -27,7 +27,11 @@ async function main() {
       "deltabox-lite: WinFsp not found; installing WinFsp automatically (approve the UAC prompt if shown)...\n",
     );
     const result = await installWinFsp({
-      onProgress: ({ message }) => process.stderr.write(`deltabox-lite: ${message}\n`),
+      onProgress: ({ stage, message }) => {
+        if (stage !== "done" && stage !== "error") {
+          process.stderr.write(`deltabox-lite: ${message}\n`);
+        }
+      },
     });
     if (result.installed) {
       process.stderr.write(
