@@ -140,19 +140,17 @@ The prebuilt binaries ship for macOS (arm64, x64), Linux (x64, arm64), and
 Windows (x64). They can be found on the
 [GitHub release](https://github.com/delta-box/deltabox-lite/releases).
 
-On Windows, use PowerShell to install `deltabox-lite` and [WinFsp](https://winfsp.dev/rel/) (required for CB-CoW modes):
-
-```powershell
-# One-step PowerShell installer (installs WinFsp via winget/verified MSI + deltabox-lite):
-irm https://raw.githubusercontent.com/delta-box/deltabox-lite/main/scripts/install.ps1 | iex
-```
-
-Or install manually with npm and the built-in WinFsp setup helper:
+On Windows, use PowerShell to install `deltabox-lite` (the npm `postinstall` hook automatically installs [WinFsp](https://winfsp.dev/rel/) via `winget` or the verified official MSI if missing — approve the single UAC prompt, no reboot needed):
 
 ```powershell
 npm install --global deltabox-lite
-deltabox setup winfsp   # checks WinFsp and silently installs via winget or verified MSI (one UAC prompt)
 deltabox --version
+```
+
+Or use the one-step PowerShell installer:
+
+```powershell
+irm https://raw.githubusercontent.com/delta-box/deltabox-lite/main/scripts/install.ps1 | iex
 ```
 
 You can also install WinFsp directly with `winget`:
@@ -161,7 +159,7 @@ You can also install WinFsp directly with `winget`:
 winget install --id WinFsp.WinFsp --exact --silent --accept-package-agreements --accept-source-agreements
 ```
 
-For automated/elevated npm provisioning, set `DELTABOX_AUTO_INSTALL_WINFSP=1` before running `npm install`. WinFsp takes effect immediately without rebooting. If WinFsp cannot be installed, use `--fs-mode copy-private`.
+Set `DELTABOX_SKIP_WINFSP_INSTALL=1` to skip automatic WinFsp installation during `npm install` (CI environments skip it automatically). If WinFsp cannot be installed, use `--fs-mode copy-private`.
 
 Windows `deltabox` commands run directly from PowerShell. Pi's `bash` tool uses
 Pi's own shell selection, which defaults to Git Bash on Windows. The CLI does

@@ -10,6 +10,7 @@ const {
   formatWinFspGuidance,
   installWinFsp,
 } = require("../index.cjs");
+const { shouldAutoInstallInPostinstall } = require("../winfsp.cjs");
 
 test("checkWinFsp reports not required on non-Windows platforms", () => {
   const status = checkWinFsp({ _platform: "darwin" });
@@ -60,10 +61,18 @@ test("checkWinFsp reports missing WinFsp and formats actionable guidance", () =>
   assert.match(status.reason, /HKLM\\SOFTWARE\\WinFsp\\InstallDir/);
 
   const guidance = formatWinFspGuidance(status);
-  assert.match(guidance, /deltabox setup winfsp/);
   assert.match(guidance, /winget install --id WinFsp\.WinFsp/);
   assert.match(guidance, /https:\/\/winfsp\.dev\/rel\//);
   assert.match(guidance, /--fs-mode copy-private/);
+});
+
+test("shouldAutoInstallInPostinstall enables auto-install by default except in CI or opt-out", () => {
+  assert.equal(shouldAutoInstallInPostinstall({}), true);
+  assert.equal(shouldAutoInstallInPostinstall({ CI: "true" }), false);
+  assert.equal(shouldAutoInstallInPostinstall({ GITHUB_ACTIONS: "true" }), false);
+  assert.equal(shouldAutoInstallInPostinstall({ CI: "true", DELTABOX_AUTO_INSTALL_WINFSP: "1" }), true);
+  assert.equal(shouldAutoInstallInPostinstall({ DELTABOX_SKIP_WINFSP_INSTALL: "1" }), false);
+  assert.equal(shouldAutoInstallInPostinstall({ DELTABOX_SKIP_WINFSP_CHECK: "1" }), false);
 });
 
 test("isWinFspMissingError recognizes Core and NTSTATUS missing WinFsp errors", () => {

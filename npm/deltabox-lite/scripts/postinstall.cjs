@@ -1,33 +1,42 @@
 #!/usr/bin/env node
 "use strict";
 
-// Post-install check for Windows WinFsp.
-// Never fails `npm install`: prints actionable setup guidance if WinFsp is
-// missing on Windows, or auto-installs silently when DELTABOX_AUTO_INSTALL_WINFSP=1.
+// Post-install hook for Windows WinFsp.
+// On Windows, if WinFsp is missing, automatically attempts silent installation
+// via winget or the SHA-256-verified official MSI (one UAC prompt if not
+// elevated, zero wizard screens, no reboot). Skips auto-install in CI or when
+// DELTABOX_SKIP_WINFSP_INSTALL=1 is set, and never fails `npm install`.
 
 if (process.platform !== "win32" || process.env.DELTABOX_SKIP_WINFSP_CHECK === "1") {
   process.exit(0);
 }
 
-const { checkWinFsp, formatWinFspGuidance, installWinFsp } = require("../winfsp.cjs");
+const {
+  checkWinFsp,
+  formatWinFspGuidance,
+  installWinFsp,
+  shouldAutoInstallInPostinstall,
+} = require("../winfsp.cjs");
 
 async function main() {
   const status = checkWinFsp();
   if (status.installed) return;
 
-  if (process.env.DELTABOX_AUTO_INSTALL_WINFSP === "1") {
-    process.stderr.write("deltabox-lite: DELTABOX_AUTO_INSTALL_WINFSP=1 is set; installing WinFsp...\n");
+  if (shouldAutoInstallInPostinstall(process.env)) {
+    process.stderr.write(
+      "deltabox-lite: WinFsp not found; installing WinFsp automatically (approve the UAC prompt if shown)...\n",
+    );
     const result = await installWinFsp({
       onProgress: ({ message }) => process.stderr.write(`deltabox-lite: ${message}\n`),
     });
     if (result.installed) {
       process.stderr.write(
-        `deltabox-lite: WinFsp installed (${result.dllPath || result.installDir}).\n`,
+        `deltabox-lite: WinFsp installed (${result.dllPath || result.installDir}); ready to use without rebooting.\n`,
       );
       return;
     }
     process.stderr.write(
-      `deltabox-lite: automatic WinFsp installation did not complete (${result.error || "unknown error"}).\n`,
+      `deltabox-lite: automatic WinFsp installation did not complete (${result.error || "cancelled or unavailable"}).\n`,
     );
   }
 

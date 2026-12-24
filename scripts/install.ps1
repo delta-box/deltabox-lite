@@ -103,7 +103,7 @@ function Ensure-WinFsp {
         return
     }
     if ($SkipWinFsp) {
-        Write-Log "warning: WinFsp is not installed; CB-CoW modes require WinFsp (run 'deltabox setup winfsp' later or use --fs-mode copy-private)"
+        Write-Log "warning: WinFsp is not installed; CB-CoW modes require WinFsp (install via 'winget install --id WinFsp.WinFsp -e' or use --fs-mode copy-private)"
         return
     }
 

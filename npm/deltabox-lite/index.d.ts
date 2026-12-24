@@ -323,7 +323,6 @@ export interface WinFspReleaseInfo {
   readonly downloadUrl: string
   readonly wingetId: string
   readonly wingetCommand: string
-  readonly cliCommand: string
 }
 
 export const WINFSP_RELEASE: WinFspReleaseInfo
@@ -337,7 +336,6 @@ export interface WinFspStatus {
   reason: string | null
   downloadUrl: string
   wingetCommand: string
-  cliCommand: string
 }
 
 export interface InstallWinFspOptions {

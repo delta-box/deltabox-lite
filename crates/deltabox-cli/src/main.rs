@@ -1,5 +1,3 @@
-mod setup;
-
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use deltabox_core::backend::DefaultBackend;
@@ -57,11 +55,6 @@ enum Command {
         #[command(subcommand)]
         cmd: ReviewCmd,
     },
-    /// Check or install platform prerequisites (such as WinFsp on Windows).
-    Setup {
-        #[command(subcommand)]
-        cmd: SetupCmd,
-    },
     #[cfg(windows)]
     #[command(name = "__windows-fs-helper", hide = true)]
     WindowsFsHelper(WindowsFsHelperArgs),
@@ -113,12 +106,6 @@ enum ReviewCmd {
     Abort(SessionProjectArgs),
     /// Keep changes pending and preserve the original rollback point.
     Skip(SessionProjectArgs),
-}
-
-#[derive(Subcommand)]
-enum SetupCmd {
-    /// Check or silently install WinFsp on Windows (required for CB-CoW modes).
-    Winfsp(setup::SetupWinFspArgs),
 }
 
 #[derive(clap::Args)]
@@ -695,14 +682,6 @@ fn main() -> anyhow::Result<()> {
                 std::time::Duration::from_secs(30),
             )?;
         }
-        Command::Setup { cmd } => match cmd {
-            SetupCmd::Winfsp(args) => {
-                let code = setup::run_winfsp(args)?;
-                if code != 0 {
-                    std::process::exit(code);
-                }
-            }
-        },
         Command::NetworkCapabilities => { println!("{{\"version\":1}}"); }
         Command::Serve => {
             let project = std::env::current_dir()?;

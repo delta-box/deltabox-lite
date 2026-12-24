@@ -101,9 +101,11 @@ if (status.required && !status.installed) {
 When `startSession()` fails on Windows because WinFsp is absent,
 `isWinFspMissingError(err)` returns `true` so plugins can prompt the user to
 install WinFsp or switch to `copy-private`. During `npm install`, the package's
-non-failing `postinstall` script prints WinFsp setup guidance on Windows when
-WinFsp is missing (set `DELTABOX_AUTO_INSTALL_WINFSP=1` to auto-install during
-provisioning, or `DELTABOX_SKIP_WINFSP_CHECK=1` to silence the check).
+non-failing `postinstall` script automatically attempts to install WinFsp on
+Windows when missing (skipped in CI or when `DELTABOX_SKIP_WINFSP_INSTALL=1` is
+set; set `DELTABOX_SKIP_WINFSP_CHECK=1` to silence the check completely). If a
+package manager such as `pnpm` skips lifecycle scripts, plugins can fall back
+to `checkWinFsp()` / `installWinFsp()` at runtime.
 
 See the [deltabox-lite repository](https://github.com/delta-box/deltabox-lite)
 for usage and policy documentation.

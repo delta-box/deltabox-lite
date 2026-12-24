@@ -16,7 +16,6 @@ const WINFSP_RELEASE = Object.freeze({
   wingetId: "WinFsp.WinFsp",
   wingetCommand:
     "winget install --id WinFsp.WinFsp --exact --silent --accept-package-agreements --accept-source-agreements",
-  cliCommand: "deltabox setup winfsp",
 });
 
 function dllNameForArch(arch) {
@@ -66,7 +65,6 @@ function checkWinFsp(options = {}) {
     reason: null,
     downloadUrl: WINFSP_RELEASE.downloadUrl,
     wingetCommand: WINFSP_RELEASE.wingetCommand,
-    cliCommand: WINFSP_RELEASE.cliCommand,
   };
 
   if (platform !== "win32") {
@@ -130,6 +128,36 @@ function isWinFspMissingError(error) {
   );
 }
 
+function isTruthyEnv(value) {
+  if (!value) return false;
+  const normalized = String(value).trim().toLowerCase();
+  return normalized !== "" && normalized !== "0" && normalized !== "false";
+}
+
+function isCiEnvironment(env = process.env) {
+  return (
+    isTruthyEnv(env.CI) ||
+    isTruthyEnv(env.GITHUB_ACTIONS) ||
+    isTruthyEnv(env.CONTINUOUS_INTEGRATION) ||
+    isTruthyEnv(env.BUILDKITE) ||
+    isTruthyEnv(env.TF_BUILD) ||
+    isTruthyEnv(env.JENKINS_URL)
+  );
+}
+
+/**
+ * Decide whether `npm` postinstall should attempt automatic WinFsp installation
+ * on Windows. Enabled by default for interactive installs, disabled in CI or
+ * when `DELTABOX_SKIP_WINFSP_INSTALL=1` is set.
+ */
+function shouldAutoInstallInPostinstall(env = process.env) {
+  if (isTruthyEnv(env.DELTABOX_SKIP_WINFSP_CHECK)) return false;
+  if (isTruthyEnv(env.DELTABOX_SKIP_WINFSP_INSTALL)) return false;
+  if (isTruthyEnv(env.DELTABOX_AUTO_INSTALL_WINFSP)) return true;
+  if (isCiEnvironment(env)) return false;
+  return true;
+}
+
 /**
  * Format human-readable installation guidance for CLI logs or plugin banners.
  */
@@ -137,8 +165,7 @@ function formatWinFspGuidance(status = checkWinFsp()) {
   if (!status.required || status.installed) return "";
   return [
     "deltabox-lite: WinFsp is not installed (required for Windows CB-CoW sessions).",
-    `  Auto-install (UAC): ${status.cliCommand}`,
-    `  Or via winget:      ${status.wingetCommand}`,
+    `  Install via winget: ${status.wingetCommand}`,
     `  Or download MSI:    ${status.downloadUrl}`,
     "  Or use copy-private mode (--fs-mode copy-private) without WinFsp.",
   ].join("\n");
@@ -415,4 +442,5 @@ module.exports = {
   isWinFspMissingError,
   formatWinFspGuidance,
   installWinFsp,
+  shouldAutoInstallInPostinstall,
 };

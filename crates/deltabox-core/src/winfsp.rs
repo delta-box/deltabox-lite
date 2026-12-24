@@ -9,18 +9,9 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Pinned official WinFsp MSI release used by the silent installer fallback.
-pub const WINFSP_VERSION: &str = "2.2.26323";
-pub const WINFSP_RELEASE_TAG: &str = "v2.2";
-pub const WINFSP_MSI_URL: &str =
-    "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi";
-pub const WINFSP_MSI_SHA256: &str =
-    "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19";
 pub const WINFSP_DOWNLOAD_URL: &str = "https://winfsp.dev/rel/";
-pub const WINFSP_WINGET_ID: &str = "WinFsp.WinFsp";
 pub const WINFSP_WINGET_COMMAND: &str =
     "winget install --id WinFsp.WinFsp --exact --silent --accept-package-agreements --accept-source-agreements";
-pub const WINFSP_CLI_COMMAND: &str = "deltabox setup winfsp";
 
 /// Snapshot of WinFsp availability on the current machine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -33,7 +24,6 @@ pub struct WinFspStatus {
     pub reason: Option<String>,
     pub download_url: String,
     pub winget_command: String,
-    pub cli_command: String,
 }
 
 impl WinFspStatus {
@@ -47,7 +37,6 @@ impl WinFspStatus {
             reason: None,
             download_url: WINFSP_DOWNLOAD_URL.into(),
             winget_command: WINFSP_WINGET_COMMAND.into(),
-            cli_command: WINFSP_CLI_COMMAND.into(),
         }
     }
 }
@@ -56,10 +45,8 @@ impl WinFspStatus {
 pub fn missing_error(detail: Option<&str>) -> Error {
     let mut message = String::from(
         "WinFsp is not installed (required for Windows CB-CoW sessions).\n\
-         Install WinFsp with one command:\n  ",
+         Install WinFsp via winget:\n  ",
     );
-    message.push_str(WINFSP_CLI_COMMAND);
-    message.push_str("\nOr via winget:\n  ");
     message.push_str(WINFSP_WINGET_COMMAND);
     message.push_str("\nOr download the installer from ");
     message.push_str(WINFSP_DOWNLOAD_URL);
@@ -148,7 +135,6 @@ mod tests {
         let err = missing_error(Some("registry key absent"));
         let msg = err.to_string();
         assert!(msg.contains("WinFsp is not installed"));
-        assert!(msg.contains(WINFSP_CLI_COMMAND));
         assert!(msg.contains(WINFSP_WINGET_COMMAND));
         assert!(msg.contains(WINFSP_DOWNLOAD_URL));
         assert!(msg.contains("--fs-mode copy-private"));
@@ -165,6 +151,6 @@ mod tests {
             assert!(!status.installed);
         }
         assert_eq!(status.download_url, WINFSP_DOWNLOAD_URL);
-        assert_eq!(status.cli_command, WINFSP_CLI_COMMAND);
+        assert_eq!(status.winget_command, WINFSP_WINGET_COMMAND);
     }
 }
