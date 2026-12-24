@@ -941,7 +941,7 @@ impl Manager {
                                                 marked_conflicts
                                                     .push((conflict.path.clone(), marked));
                                                 remaining.push(crate::error::PathConflict {
-                                                    path: conflict.path,
+                                                    path: conflict.path.clone(),
                                                     host_change: conflict.host_change,
                                                     markers_written: true,
                                                 });

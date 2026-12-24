@@ -411,11 +411,13 @@ pub(super) fn publish(
     if !conflicts.is_empty() {
         if !marked_conflicts.is_empty() {
             for (k, rel, bytes) in clean_merges.iter().chain(marked_conflicts.iter()) {
-                let live_path = manifest.live.join(rel);
-                if let Some(parent) = live_path.parent() {
-                    fs::create_dir_all(parent)?;
+                if let Some(live_root) = &manifest.live {
+                    let live_path = live_root.join(rel);
+                    if let Some(parent) = live_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&live_path, bytes)?;
                 }
-                fs::write(&live_path, bytes)?;
                 if let Some(current) = host.get(k) {
                     baseline.entries.insert(k.clone(), current.clone());
                 }
@@ -430,11 +432,13 @@ pub(super) fn publish(
     let mut merged_paths = Vec::new();
     for (k, rel, merged) in &clean_merges {
         fs::write(stage.join("tree").join(rel), merged)?;
-        let live_path = manifest.live.join(rel);
-        if let Some(parent) = live_path.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(live_root) = &manifest.live {
+            let live_path = live_root.join(rel);
+            if let Some(parent) = live_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&live_path, merged)?;
         }
-        fs::write(&live_path, merged)?;
         merged_paths.push(k.replace('\\', "/"));
     }
 
