@@ -745,7 +745,6 @@ impl Manager {
             checkpoint_id: checkpoint.id.to_string(),
             applied,
             folded_publications: None,
-            merged_paths: None,
         })
     }
 
@@ -761,10 +760,10 @@ impl Manager {
         // Processes left running in the session keep writing. Hold their
         // writes from the change list through the engine commit, so what is
         // published is exactly what the engine accepts.
-        let mut freeze = self.freeze_writes(record)?;
-        let mut freeze_id = freeze.as_ref().map(control::Freeze::id);
+        let freeze = self.freeze_writes(record)?;
+        let freeze_id = freeze.as_ref().map(control::Freeze::id);
         crate::test_hooks::maybe_pause("private_commit_frozen");
-        let mut changes = self.engine_changes(record, None)?;
+        let changes = self.engine_changes(record, None)?;
         if changes.is_empty() {
             let checkpoint = match self.request(
                 record,
@@ -783,13 +782,12 @@ impl Manager {
                 checkpoint_id: checkpoint.id.to_string(),
                 applied: 0,
                 folded_publications: None,
-                merged_paths: None,
             });
         }
         // Name the frozen state, so recovery can tell whether the session still
         // matches what reached the host. Without a freeze there is no single
         // state to name; recovery then rolls back instead.
-        let mut frozen_checkpoint = match freeze_id {
+        let frozen_checkpoint = match freeze_id {
             Some(_) => match self.request(
                 record,
                 ControlCommand::Checkpoint {
@@ -843,7 +841,7 @@ impl Manager {
         // Filtering the publish set here keeps them out of the staged tree, the
         // host application, and the publog in one move; the engine commit below
         // still retains them for the session, so abort/undo are unaffected.
-        let mut publish_changes: Vec<_> = changes
+        let publish_changes: Vec<_> = changes
             .iter()
             .filter(|change| crate::publog::is_publishable(&change.path))
             .cloned()
@@ -853,7 +851,6 @@ impl Manager {
         // and may be overridden without a prior sync, inside this same lock
         // window. The endorsement set is built from the log, never from the
         // host tree, so stranger changes keep failing validation closed.
-        let mut merged_paths: Vec<String> = Vec::new();
         let endorsed = if params.ours {
             let mut endorsed = std::collections::BTreeMap::new();
             for entry in crate::publog::entries_since(&self.project, 0)? {
@@ -862,156 +859,6 @@ impl Manager {
                 }
             }
             Some(endorsed)
-        } else if params.merge {
-            let mut all_sibling = std::collections::BTreeMap::new();
-            for entry in crate::publog::entries_since(&self.project, 0)? {
-                for (path, digest) in entry.digests {
-                    all_sibling.insert(path, digest);
-                }
-            }
-            match accepted.validate_with_endorsement(
-                &self.project,
-                publish_changes.iter().map(|c| c.path.clone()),
-                None,
-            ) {
-                Ok(()) => None,
-                Err(Error::ProjectConflict(report)) => {
-                    let change_by_path: std::collections::HashMap<
-                        &str,
-                        &deltafs_fuse::engine::Change,
-                    > = publish_changes
-                        .iter()
-                        .map(|c| (c.path.as_str(), c))
-                        .collect();
-                    let mut clean_merges: Vec<(String, Vec<u8>)> = Vec::new();
-                    let mut marked_conflicts: Vec<(String, Vec<u8>)> = Vec::new();
-                    let mut merge_endorsed = std::collections::BTreeMap::new();
-                    let mut remaining = Vec::new();
-                    for conflict in report.conflicts {
-                        let host_path = self.project.join(&conflict.path);
-                        let host_is_file = host_path
-                            .symlink_metadata()
-                            .ok()
-                            .is_some_and(|m| m.file_type().is_file());
-                        let host_digest = if host_is_file {
-                            Some(crate::publog::file_digest(&host_path)?)
-                        } else {
-                            None
-                        };
-                        let sibling_match = host_digest
-                            .as_ref()
-                            .is_some_and(|d| all_sibling.get(&conflict.path) == Some(d));
-                        let mut handled = false;
-                        if sibling_match {
-                            if let Some(change) = change_by_path.get(conflict.path.as_str()) {
-                                let live_path = record.source.join(&conflict.path);
-                                let live_is_file = change.kind
-                                    != deltafs_fuse::engine::ChangeKind::Deleted
-                                    && live_path
-                                        .symlink_metadata()
-                                        .ok()
-                                        .is_some_and(|m| m.file_type().is_file());
-                                let base_bytes =
-                                    if change.kind == deltafs_fuse::engine::ChangeKind::Added {
-                                        Some(&[][..])
-                                    } else {
-                                        change.old_bytes.as_deref()
-                                    };
-                                if live_is_file {
-                                    if let Some(base_bytes) = base_bytes {
-                                        let ours_bytes = fs::read(&live_path)?;
-                                        let theirs_bytes = fs::read(&host_path)?;
-                                        match crate::merge::merge_bytes(
-                                            base_bytes,
-                                            &ours_bytes,
-                                            &theirs_bytes,
-                                            crate::merge::DEFAULT_OURS_LABEL,
-                                            crate::merge::DEFAULT_THEIRS_LABEL,
-                                        ) {
-                                            Ok(crate::merge::MergeOutcome::Clean(merged)) => {
-                                                clean_merges
-                                                    .push((conflict.path.clone(), merged));
-                                                merge_endorsed.insert(
-                                                    conflict.path.clone(),
-                                                    host_digest.unwrap(),
-                                                );
-                                                handled = true;
-                                            }
-                                            Ok(crate::merge::MergeOutcome::Conflict(marked)) => {
-                                                marked_conflicts
-                                                    .push((conflict.path.clone(), marked));
-                                                remaining.push(crate::error::PathConflict {
-                                                    path: conflict.path.clone(),
-                                                    host_change: conflict.host_change,
-                                                    markers_written: true,
-                                                });
-                                                handled = true;
-                                            }
-                                            Err(_) => {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if !handled {
-                            remaining.push(conflict);
-                        }
-                    }
-                    if !remaining.is_empty() {
-                        drop(freeze);
-                        if !marked_conflicts.is_empty() {
-                            let mut forward = Vec::new();
-                            for (path, bytes) in clean_merges.iter().chain(marked_conflicts.iter())
-                            {
-                                fs::write(record.mountpoint.join(path), bytes)?;
-                                forward.push(crate::private_publish::PublishChange {
-                                    path: path.clone(),
-                                    kind: deltafs_fuse::engine::ChangeKind::Modified,
-                                    existed: true,
-                                    namespace_changed: false,
-                                });
-                            }
-                            accepted.refresh(&self.project, &forward)?;
-                        }
-                        return Err(Error::ProjectConflict(
-                            crate::error::ConflictReport::new(report.message, remaining),
-                        ));
-                    }
-                    if !clean_merges.is_empty() {
-                        drop(freeze);
-                        for (path, merged) in &clean_merges {
-                            fs::write(record.mountpoint.join(path), merged)?;
-                            merged_paths.push(path.clone());
-                        }
-                        freeze = self.freeze_writes(record)?;
-                        freeze_id = freeze.as_ref().map(control::Freeze::id);
-                        changes = self.engine_changes(record, None)?;
-                        publish_changes = changes
-                            .iter()
-                            .filter(|change| crate::publog::is_publishable(&change.path))
-                            .cloned()
-                            .collect();
-                        frozen_checkpoint = match freeze_id {
-                            Some(_) => match self.request(
-                                record,
-                                ControlCommand::Checkpoint {
-                                    label: Some("publish".into()),
-                                },
-                            )? {
-                                ResultValue::Checkpoint(checkpoint) => Some(checkpoint.id),
-                                _ => {
-                                    return Err(Error::Backend(
-                                        "unexpected checkpoint response".into(),
-                                    ))
-                                }
-                            },
-                            None => None,
-                        };
-                    }
-                    Some(merge_endorsed)
-                }
-                Err(error) => return Err(error),
-            }
         } else {
             None
         };
@@ -1074,7 +921,6 @@ impl Manager {
             checkpoint_id: checkpoint.id.to_string(),
             applied,
             folded_publications: (folded > 0).then_some(folded),
-            merged_paths: (!merged_paths.is_empty()).then_some(merged_paths),
         })
     }
 
@@ -1232,7 +1078,6 @@ impl Manager {
             session_id: session_id.into(),
             checkpoint: None,
             ours: false,
-            merge: false,
         })
     }
 

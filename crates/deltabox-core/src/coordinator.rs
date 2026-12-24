@@ -483,11 +483,6 @@ impl SessionCoordinator {
     }
 
     pub fn commit(&self, params: CommitParams) -> Result<CommitResult> {
-        if params.ours && params.merge {
-            return Err(Error::InvalidPolicy(
-                "commit cannot combine `ours` and `merge` conflict policies".into(),
-            ));
-        }
         match self.route(&params.session_id)? {
             Route::CopyPrivate(manager) => manager.commit(params),
             #[cfg(target_os = "linux")]

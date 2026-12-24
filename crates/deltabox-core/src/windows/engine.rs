@@ -1178,8 +1178,8 @@ impl Engine {
     pub fn commit(&mut self, target: Option<&str>) -> Result<(String, usize)> {
         if self.manifest.fs_mode == FilesystemMode::CbcowPrivate {
             return self
-                .commit_private(target, false, false)
-                .map(|(id, applied, _, _)| (id, applied));
+                .commit_private(target, false)
+                .map(|(id, applied, _)| (id, applied));
         }
         self.accept(target)
     }
@@ -1206,8 +1206,7 @@ impl Engine {
         &mut self,
         target: Option<&str>,
         ours: bool,
-        merge: bool,
-    ) -> Result<(String, usize, u64, Vec<String>)> {
+    ) -> Result<(String, usize, u64)> {
         self.boundary()?;
         let target = match target {
             Some(id) => id.to_owned(),
@@ -1218,9 +1217,6 @@ impl Engine {
         let stage = self.state.join(format!("publish-{}", uuid::Uuid::new_v4()));
         let result = (|| {
             self.materialize(cursor, &stage.join("tree"))?;
-            if merge {
-                self.materialize(0, &stage.join("base"))?;
-            }
             let mut next = self.manifest.clone();
             next.accepted = target.clone();
             next.checkpoints.retain(|p| p.cursor >= cursor);
@@ -1228,14 +1224,13 @@ impl Engine {
                 p.info.committed = p.info.id == target;
             }
             next.review = None;
-            let (folded, merged_paths) = super::private::publish(
+            let folded = super::private::publish(
                 &self.state,
                 &self.manifest,
                 &next,
                 &changes,
                 &stage,
                 ours,
-                merge,
                 &|| Ok(()),
             )?;
             self.manifest = next;
@@ -1248,7 +1243,6 @@ impl Engine {
                     .filter(|c| !super::private::is_draft(&c.path))
                     .count(),
                 folded,
-                merged_paths,
             ))
         })();
         // A failed recovery must keep its backups and block further mutations.

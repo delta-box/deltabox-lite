@@ -880,19 +880,9 @@ impl Manager {
         self.enforce_storage_limit(&meta, &state)?;
         let (seen, folded) = self.publog_cursor(&params.session_id)?;
         let endorsed_until = endorsement_bound(&params, seen);
-        let result = match state.commit(target, endorsed_until, params.merge) {
-            Ok(result) => result,
-            Err(Error::ProjectConflict(report))
-                if params.merge && report.conflicts.iter().any(|c| c.markers_written) =>
-            {
-                self.finish_events(&mut state, &tracker, true)?;
-                self.advance_publog_after_merge_markers(&params.session_id, &report)?;
-                return Err(Error::ProjectConflict(report));
-            }
-            Err(error) => return Err(error),
-        };
+        let result = state.commit(target, endorsed_until)?;
         self.finish_events(&mut state, &tracker, false)?;
-        let (id, published, merged_paths) = result;
+        let (id, published) = result;
         let applied = published.len();
         self.record_publication(&params.session_id, &published)?;
         self.save_review(&params.session_id, None)?;
@@ -901,45 +891,7 @@ impl Manager {
             checkpoint_id: id.to_string(),
             applied,
             folded_publications: (folded > 0).then_some(folded),
-            merged_paths: (!merged_paths.is_empty()).then_some(merged_paths),
         })
-    }
-
-    /// After commit-time merge wrote conflict markers into the private live
-    /// tree, advance `publog.seq` when no unmerged sibling publication remains
-    /// in the conflict report. Strangers are absent from the publog so they
-    /// keep failing closed even after the cursor advances.
-    fn advance_publog_after_merge_markers(
-        &self,
-        session_id: &str,
-        report: &crate::error::ConflictReport,
-    ) -> Result<()> {
-        let mut sibling_digests = std::collections::BTreeMap::new();
-        for entry in crate::publog::entries_since(&self.project, 0)? {
-            for (path, digest) in entry.digests {
-                sibling_digests.insert(path, digest);
-            }
-        }
-        let has_unmerged_sibling = report.conflicts.iter().any(|conflict| {
-            if conflict.markers_written {
-                return false;
-            }
-            let host_path = self.project.join(&conflict.path);
-            host_path.is_file()
-                && sibling_digests.get(&conflict.path).is_some_and(|expected| {
-                    crate::publog::file_digest(&host_path)
-                        .map(|actual| actual == *expected)
-                        .unwrap_or(false)
-                })
-        });
-        if !has_unmerged_sibling {
-            let head = crate::publog::head_seq(&self.project)?;
-            fs::write(
-                self.store(session_id).join("publog.seq"),
-                format!("{head}\n"),
-            )?;
-        }
-        Ok(())
     }
 
     /// The session's publog cursor (`seen`) and how many sibling publications
@@ -1113,7 +1065,6 @@ impl Manager {
                     session_id: session_id.into(),
                     checkpoint: None,
                     ours: false,
-                    merge: false,
                 },
             );
         }
@@ -1124,7 +1075,6 @@ impl Manager {
             session_id: session_id.into(),
             checkpoint: None,
             ours: false,
-            merge: false,
         })
     }
 
@@ -1342,17 +1292,7 @@ impl Manager {
         let target = parse_checkpoint(params.checkpoint.as_deref())?;
         let (seen, folded) = self.publog_cursor(&params.session_id)?;
         let endorsed_until = endorsement_bound(&params, seen);
-        let (id, published, merged_paths) =
-            match session.state.commit(target, endorsed_until, params.merge) {
-                Ok(result) => result,
-                Err(Error::ProjectConflict(report))
-                    if params.merge && report.conflicts.iter().any(|c| c.markers_written) =>
-                {
-                    self.advance_publog_after_merge_markers(&params.session_id, &report)?;
-                    return Err(Error::ProjectConflict(report));
-                }
-                Err(error) => return Err(error),
-            };
+        let (id, published) = session.state.commit(target, endorsed_until)?;
         let applied = published.len();
         self.record_publication(&params.session_id, &published)?;
         session.review = None;
@@ -1362,7 +1302,6 @@ impl Manager {
             checkpoint_id: id.to_string(),
             applied,
             folded_publications: (folded > 0).then_some(folded),
-            merged_paths: (!merged_paths.is_empty()).then_some(merged_paths),
         })
     }
 

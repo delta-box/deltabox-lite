@@ -288,15 +288,8 @@ struct CommitArgs {
     /// With --sync: after each fold, retry the commit so the session's own
     /// version of every conflicted path wins. Bounded; exits non-zero with a
     /// fresh baseline if siblings keep landing first.
-    #[arg(long, requires = "sync", conflicts_with = "merge")]
+    #[arg(long, requires = "sync")]
     ours: bool,
-    /// Attempt an in-lock 3-way text merge (base vs ours vs theirs) for
-    /// contested files modified by digest-endorsed sibling publications. Clean
-    /// merges publish automatically; overlapping edits abort the commit
-    /// without touching the host and write conflict markers into the private
-    /// workspace.
-    #[arg(long, conflicts_with = "ours")]
-    merge: bool,
 }
 
 #[derive(clap::Args)]
@@ -370,12 +363,7 @@ fn render_conflict(error: &deltabox_core::error::Error) {
                 deltabox_core::changeset::ChangeKind::Modified => "M",
                 deltabox_core::changeset::ChangeKind::Deleted => "D",
             };
-            let detail = if conflict.markers_written {
-                "conflict markers written in workspace"
-            } else {
-                "changed on the host"
-            };
-            eprintln!("  {mark} {} ({detail})", conflict.path);
+            eprintln!("  {mark} {} (changed on the host)", conflict.path);
         }
         let n = report.conflicts.len();
         let suffix = if report.truncated { ", list truncated" } else { "" };
@@ -538,7 +526,6 @@ fn main() -> anyhow::Result<()> {
                     session_id: args.session.clone(),
                     checkpoint: args.checkpoint.clone(),
                     ours: args.ours,
-                    merge: args.merge,
                 });
                 match result {
                     Ok(result) => {
@@ -552,12 +539,7 @@ fn main() -> anyhow::Result<()> {
                         break;
                     }
                     Err(error @ deltabox_core::error::Error::ProjectConflict(_))
-                        if args.sync
-                            && !matches!(
-                                &error,
-                                deltabox_core::error::Error::ProjectConflict(report)
-                                    if report.conflicts.iter().any(|c| c.markers_written)
-                            ) =>
+                        if args.sync =>
                     {
                         let synced = match manager.sync(&args.session) {
                             Ok(synced) => synced,
@@ -889,7 +871,6 @@ fn run_transaction(args: RunArgs) -> anyhow::Result<i32> {
                     session_id: session_id.clone(),
                     checkpoint: None,
                     ours: false,
-                    merge: false,
                 })?;
                 eprintln!("deltabox: committed {} path(s)", committed.applied);
             }

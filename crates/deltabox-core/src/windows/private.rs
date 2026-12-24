@@ -301,9 +301,8 @@ pub(super) fn publish(
     changes: &[Change],
     stage: &Path,
     ours: bool,
-    merge: bool,
     check: &dyn Fn() -> Result<()>,
-) -> Result<(u64, Vec<String>)> {
+) -> Result<u64> {
     let parent = state.parent().unwrap();
     let _publish = lock(&parent.join("publish.lock"), Duration::from_secs(660))?;
     recover_locked(parent)?;
@@ -336,110 +335,22 @@ pub(super) fn publish(
             ancestor = p.parent();
         }
     }
-    let mut conflicts = Vec::new();
-    let mut clean_merges: Vec<(String, String, Vec<u8>)> = Vec::new();
-    let mut marked_conflicts: Vec<(String, String, Vec<u8>)> = Vec::new();
-    let path_by_key: BTreeMap<String, String> = changes
+    let conflicts: Vec<_> = validate
         .iter()
-        .filter(|c| !is_draft(&c.path))
-        .map(|c| (key(&c.path), c.path.clone()))
-        .collect();
-    for p in &validate {
-        let (before, current) = (baseline.entries.get(p), host.get(p));
-        if before == current {
-            continue;
-        }
-        let sibling_endorsed = endorsed.get(p).is_some_and(|v| v.as_ref() == current);
-        if ours && sibling_endorsed {
-            continue;
-        }
-        let host_change = kind(before, current);
-        if merge && sibling_endorsed {
-            if let Some(rel) = path_by_key.get(p) {
-                let host_path = manifest.source.join(rel);
-                let live_staged = stage.join("tree").join(rel);
-                let base_staged = stage.join("base").join(rel);
-                let host_is_file = host_path
-                    .symlink_metadata()
-                    .ok()
-                    .is_some_and(|m| m.file_type().is_file());
-                let live_is_file = live_staged
-                    .symlink_metadata()
-                    .ok()
-                    .is_some_and(|m| m.file_type().is_file());
-                let base_bytes = match fs::symlink_metadata(&base_staged) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
-                    Ok(m) if m.file_type().is_file() => Some(fs::read(&base_staged)?),
-                    _ => None,
-                };
-                if host_is_file && live_is_file {
-                    if let Some(base_bytes) = base_bytes {
-                        let ours_bytes = fs::read(&live_staged)?;
-                        let theirs_bytes = fs::read(&host_path)?;
-                        match crate::merge::merge_bytes(
-                            &base_bytes,
-                            &ours_bytes,
-                            &theirs_bytes,
-                            crate::merge::DEFAULT_OURS_LABEL,
-                            crate::merge::DEFAULT_THEIRS_LABEL,
-                        ) {
-                            Ok(crate::merge::MergeOutcome::Clean(merged)) => {
-                                clean_merges.push((p.clone(), rel.clone(), merged));
-                                continue;
-                            }
-                            Ok(crate::merge::MergeOutcome::Conflict(marked)) => {
-                                marked_conflicts.push((p.clone(), rel.clone(), marked));
-                                conflicts.push(PathConflict {
-                                    path: p.replace('\\', "/"),
-                                    host_change,
-                                    markers_written: true,
-                                });
-                                continue;
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-            }
-        }
-        conflicts.push(PathConflict {
+        .filter(|p| {
+            let (before, current) = (baseline.entries.get(*p), host.get(*p));
+            before != current && !(ours && endorsed.get(*p).is_some_and(|v| v.as_ref() == current))
+        })
+        .map(|p| PathConflict {
             path: p.replace('\\', "/"),
-            host_change,
-            markers_written: false,
-        });
-    }
+            host_change: kind(baseline.entries.get(p), host.get(p)),
+        })
+        .collect();
     if !conflicts.is_empty() {
-        if !marked_conflicts.is_empty() {
-            for (k, rel, bytes) in clean_merges.iter().chain(marked_conflicts.iter()) {
-                if let Some(live_root) = &manifest.live {
-                    let live_path = live_root.join(rel);
-                    if let Some(parent) = live_path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&live_path, bytes)?;
-                }
-                if let Some(current) = host.get(k) {
-                    baseline.entries.insert(k.clone(), current.clone());
-                }
-            }
-            write_json_durable(&state.join("baseline.json"), &baseline, durable)?;
-        }
         return Err(Error::ProjectConflict(ConflictReport::new(
             "host paths changed since the private baseline",
             conflicts,
         )));
-    }
-    let mut merged_paths = Vec::new();
-    for (k, rel, merged) in &clean_merges {
-        fs::write(stage.join("tree").join(rel), merged)?;
-        if let Some(live_root) = &manifest.live {
-            let live_path = live_root.join(rel);
-            if let Some(parent) = live_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&live_path, merged)?;
-        }
-        merged_paths.push(k.replace('\\', "/"));
     }
 
     let incoming = stage.join("incoming");
@@ -560,7 +471,7 @@ pub(super) fn publish(
     // failure into a successful commit by rereading the cached decision.
     result?;
     recover_locked(parent)?;
-    Ok((folded, merged_paths))
+    Ok(folded)
 }
 
 pub(super) fn sync(engine: &mut Engine, changes: &[Change]) -> Result<SyncResult> {

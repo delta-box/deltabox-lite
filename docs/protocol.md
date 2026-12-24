@@ -27,7 +27,7 @@ each response is one JSON object per line.
 | `session.exec` | `{session_id, argv, cwd?, env?, label?, execution_profile?}` | `ExecResult` |
 | `checkpoint.create` | `{session_id, label?}` | `CheckpointInfo` |
 | `diff.list` | `{session_id, from?, to?}` | `DiffResult` |
-| `changes.commit` | `{session_id, checkpoint?, ours?, merge?}` | `CommitResult` |
+| `changes.commit` | `{session_id, checkpoint?}` | `CommitResult` |
 | `changes.abort` | `{session_id, checkpoint?}` | `AbortResult` |
 | `session.sync` | `{session_id}` | `SyncResult` |
 | `review.begin` | `{session_id, kind, label?}` | `ActiveReview` |
@@ -84,21 +84,9 @@ provider has no mountpoint and does not expose its restartable event helper PID.
 
 `ExecResult` = `{exit_code, stdout, stderr, duration_ms, truncated}`.
 
-`CommitResult` may carry `folded_publications` (how many sibling publications
-the commit's baseline was fast-forwarded over) and `merged_paths` (paths
-automatically merged via commit-time 3-way text merge when `merge: true` is
-set). Orchestrators must re-verify (build/test) after any commit that folded
-or merged sibling work.
-
-When `merge: true` is set on `changes.commit` (CLI: `deltabox commit --merge`),
-contested regular text files whose host content is a digest-endorsed sibling
-publication are 3-way merged (`base` vs `ours` vs `theirs`) inside the
-publish-lock window. Clean merges publish automatically; overlapping edits
-abort the commit without touching the host and write standard conflict markers
-(`<<<<<<< ours` / `=======` / `>>>>>>> theirs`) into the session's private
-workspace (`markers_written: true` on the corresponding `PathConflict`).
-Non-text, oversized, structural, or external (non-sibling) changes fail closed.
-`ours` and `merge` are mutually exclusive.
+`CommitResult` may carry `folded_publications`: how many sibling publications
+the commit's baseline was fast-forwarded over. Orchestrators must re-verify
+(build/test) after any commit that folded sibling work.
 
 `session.sync` is the losing side of a commit conflict: it advances the
 session's baseline over sibling publications, reports sibling-changed paths
@@ -110,7 +98,7 @@ and commit again. Requires `cbcow-private`: through and copy-private
 sessions are rejected with an unsupported-operation error.
 
 A commit rejected because the host moved returns error `data` =
-`{"type": "project-conflict", message, conflicts: [{path, host_change, markers_written?}],
+`{"type": "project-conflict", message, conflicts: [{path, host_change}],
 truncated}` alongside the unchanged error `message`.
 
 `label` on `session.exec` is optional free-form attribution (e.g. the Pi tool

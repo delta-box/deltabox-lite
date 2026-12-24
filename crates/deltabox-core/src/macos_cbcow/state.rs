@@ -506,8 +506,7 @@ impl State {
         &mut self,
         target: Option<u64>,
         endorsed_until: u64,
-        merge: bool,
-    ) -> Result<(u64, Vec<crate::publog::PublogChange>, Vec<String>)> {
+    ) -> Result<(u64, Vec<crate::publog::PublogChange>)> {
         if let Some(target) = target {
             self.abort(Some(target))?;
         }
@@ -524,18 +523,14 @@ impl State {
             .filter(|path| crate::publog::is_publishable(path.as_str()))
             .cloned()
             .collect();
-        let merged_paths = if self.manifest.mode == Mode::Private {
-            validate_or_merge_paths(
+        if self.manifest.mode == Mode::Private {
+            validate_paths(
                 &self.root.join(BASE_DIR),
-                &self.live(),
                 &self.project,
                 &paths,
                 endorsed_until,
-                merge,
-            )?
-        } else {
-            Vec::new()
-        };
+            )?;
+        }
         // Describe what this commit publishes while the trees are still
         // pre-apply: staged-vs-base presence yields the change kind, and the
         // pre-apply host (base for through mode, whose host already carries
@@ -631,7 +626,7 @@ impl State {
         remove_path(&self.root.join(TRANSACTION_FILE))?;
         remove_path(&transaction_root)?;
         self.cleanup_orphans()?;
-        Ok((checkpoint_id, published, merged_paths))
+        Ok((checkpoint_id, published))
     }
 
     fn require_checkpoint(&self, id: u64) -> Result<()> {
@@ -1127,36 +1122,28 @@ fn apply_snapshot(snapshot: &Path, target: &Path, durable: bool) -> Result<()> {
     Ok(())
 }
 
-fn validate_or_merge_paths(
+fn validate_paths(
     base: &Path,
-    live: &Path,
     host: &Path,
     paths: &BTreeSet<String>,
     endorsed_until: u64,
-    merge: bool,
-) -> Result<Vec<String>> {
+) -> Result<()> {
     // Digests of publications this session has ACKNOWLEDGED (its publog
     // cursor covers them, i.e. it synced or started after they landed). A
     // mismatching host file whose content is such a publication is accepted
-    // baseline movement. Publications past the cursor stay conflicts unless
-    // `merge` is enabled, in which case digest-endorsed sibling publications
-    // participate in 3-way text merge. Anything without a digest match (dirs,
-    // symlinks, strangers) always fails closed.
+    // baseline movement. Publications past the cursor stay conflicts: the
+    // session has not seen them, so first-committer-wins must hold. Anything
+    // without a digest match (dirs, symlinks, strangers) fails closed.
     let mut endorsed = std::collections::BTreeMap::new();
-    let mut all_sibling = std::collections::BTreeMap::new();
     for entry in crate::publog::entries_since(host, 0)? {
+        if entry.seq > endorsed_until {
+            continue;
+        }
         for (path, digest) in entry.digests {
-            if entry.seq <= endorsed_until {
-                endorsed.insert(path.clone(), digest.clone());
-            }
-            if merge {
-                all_sibling.insert(path, digest);
-            }
+            endorsed.insert(path, digest);
         }
     }
     let mut conflicts = Vec::new();
-    let mut clean_merges: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut marked_conflicts: Vec<(String, Vec<u8>)> = Vec::new();
     for path in paths {
         let base_entry = existing(base.join(path));
         let host_entry = existing(host.join(path));
@@ -1164,98 +1151,27 @@ fn validate_or_merge_paths(
             continue;
         }
         let host_path = host.join(path);
-        let host_is_file = host_path
-            .symlink_metadata()
-            .ok()
-            .is_some_and(|meta| meta.file_type().is_file());
-        let host_digest = if host_is_file {
-            Some(crate::publog::file_digest(&host_path)?)
-        } else {
-            None
-        };
-        if let Some(ref digest) = host_digest {
-            if endorsed.get(path) == Some(digest) {
-                continue;
+        if host_path.is_file() {
+            if let Some(expected) = endorsed.get(path) {
+                if crate::publog::file_digest(&host_path)? == *expected {
+                    continue;
+                }
             }
         }
-        let host_change = match (&base_entry, &host_entry) {
-            (None, Some(_)) => ChangeKind::Added,
-            (Some(_), None) => ChangeKind::Deleted,
-            _ => ChangeKind::Modified,
-        };
-        if merge
-            && host_digest
-                .as_ref()
-                .is_some_and(|digest| all_sibling.get(path) == Some(digest))
         {
-            let live_path = live.join(path);
-            let live_is_file = live_path
-                .symlink_metadata()
-                .ok()
-                .is_some_and(|meta| meta.file_type().is_file());
-            let base_bytes = match &base_entry {
-                None => Some(Vec::new()),
-                Some(path_buf)
-                    if path_buf
-                        .symlink_metadata()
-                        .ok()
-                        .is_some_and(|meta| meta.file_type().is_file()) =>
-                {
-                    Some(fs::read(path_buf)?)
-                }
-                Some(_) => None,
+            let host_change = match (&base_entry, &host_entry) {
+                (None, Some(_)) => ChangeKind::Added,
+                (Some(_), None) => ChangeKind::Deleted,
+                _ => ChangeKind::Modified,
             };
-            if live_is_file {
-                if let Some(base_bytes) = base_bytes {
-                    let ours_bytes = fs::read(&live_path)?;
-                    let theirs_bytes = fs::read(&host_path)?;
-                    match crate::merge::merge_bytes(
-                        &base_bytes,
-                        &ours_bytes,
-                        &theirs_bytes,
-                        crate::merge::DEFAULT_OURS_LABEL,
-                        crate::merge::DEFAULT_THEIRS_LABEL,
-                    ) {
-                        Ok(crate::merge::MergeOutcome::Clean(merged)) => {
-                            clean_merges.push((path.clone(), merged));
-                            continue;
-                        }
-                        Ok(crate::merge::MergeOutcome::Conflict(marked)) => {
-                            marked_conflicts.push((path.clone(), marked));
-                            conflicts.push(PathConflict {
-                                path: path.clone(),
-                                host_change,
-                                markers_written: true,
-                            });
-                            continue;
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
+            conflicts.push(PathConflict {
+                path: path.clone(),
+                host_change,
+            });
         }
-        conflicts.push(PathConflict {
-            path: path.clone(),
-            host_change,
-            markers_written: false,
-        });
     }
     if conflicts.is_empty() {
-        for (path, merged) in &clean_merges {
-            fs::write(live.join(path), merged)?;
-        }
-        return Ok(clean_merges.into_iter().map(|(path, _)| path).collect());
-    }
-    // All-or-nothing on the host: nothing touches `host`, but any text-merged
-    // or conflict-marked files are written into the private `live` workspace
-    // so the agent can resolve the conflict markers and recommit.
-    if !marked_conflicts.is_empty() {
-        for (path, merged) in &clean_merges {
-            fs::write(live.join(path), merged)?;
-        }
-        for (path, marked) in &marked_conflicts {
-            fs::write(live.join(path), marked)?;
-        }
+        return Ok(());
     }
     let message = format!(
         "host path changed after session start: {}",
@@ -1863,7 +1779,7 @@ mod tests {
             reopened.index.as_ref().unwrap().entries.get("a.txt"),
             Some(&Entry::read(&project.path().join("a.txt")).unwrap())
         );
-        reopened.commit(None, 0, false).unwrap();
+        reopened.commit(None, 0).unwrap();
         assert_eq!(reopened.manifest.index_generation, base_generation);
         assert_eq!(
             reopened.manifest.index_deltas,
@@ -1940,7 +1856,7 @@ mod tests {
             fs::read_to_string(project.path().join("a.txt")).unwrap(),
             "v1"
         );
-        state.commit(None, 0, false).unwrap();
+        state.commit(None, 0).unwrap();
         fs::write(project.path().join("a.txt"), "pending").unwrap();
         state.mark_paths(["a.txt".into()]).unwrap();
         state.abort(None).unwrap();
@@ -1966,7 +1882,7 @@ mod tests {
         );
         fs::write(state.live().join("a.txt"), "committed").unwrap();
         state.mark_paths(["a.txt".into()]).unwrap();
-        state.commit(None, 0, false).unwrap();
+        state.commit(None, 0).unwrap();
         assert_eq!(
             fs::read_to_string(project.path().join("a.txt")).unwrap(),
             "committed"
@@ -1984,7 +1900,7 @@ mod tests {
         state
             .mark_paths(["a.txt".into(), "peer.txt".into()])
             .unwrap();
-        state.commit(None, 0, false).unwrap();
+        state.commit(None, 0).unwrap();
         fs::remove_file(project.path().join("a.txt")).unwrap();
         fs::remove_file(project.path().join("peer.txt")).unwrap();
         state
@@ -2541,7 +2457,7 @@ mod tests {
         fs::write(project.path().join("a.txt"), "three").unwrap();
         state.mark_paths(["a.txt".into()]).unwrap();
 
-        state.commit(Some(one), 0, false).unwrap();
+        state.commit(Some(one), 0).unwrap();
         assert_eq!(
             fs::read_to_string(project.path().join("a.txt")).unwrap(),
             "one"
