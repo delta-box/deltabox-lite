@@ -67,6 +67,7 @@ impl Manager {
             return Err(Error::Unsupported("use start_copy_private for copy-private sessions".into()));
         }
         crate::capabilities::PlatformCapabilities::current(mode,self.command_execution).check_start(durability,group)?;
+        crate::winfsp::ensure_available()?;
         if durability==DurabilityMode::Strict {
             crate::windows::durability::qualify(&self.project)?;
             crate::windows::durability::qualify(&self.state)?;
@@ -210,7 +211,14 @@ impl Manager {
             if store.join("ready.json").exists() {return Ok(());}
             let mut exit=0;
             if unsafe { windows_sys::Win32::System::Threading::GetExitCodeProcess(child.0,&mut exit) } == 0 {return Err(std::io::Error::last_os_error().into());}
-            if exit!=259 {return Err(Error::FilesystemUnavailable(format!("Windows filesystem helper exited with {exit}; see {}",store.join("helper.log").display())));}
+            if exit!=259 {
+                let log_path=store.join("helper.log");
+                let log_detail=fs::read_to_string(&log_path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                return Err(Error::FilesystemUnavailable(match log_detail {
+                    Some(detail) => format!("Windows filesystem helper exited with {exit}: {detail}"),
+                    None => format!("Windows filesystem helper exited with {exit}; see {}",log_path.display()),
+                }));
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
         // The helper owns no workload at startup; do not leave a late mount after a failed start.

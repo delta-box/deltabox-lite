@@ -27,5 +27,24 @@ function loadNative() {
 }
 
 const { spawn, exec, DeltaboxChildProcess } = require("./child.cjs");
+const {
+  WINFSP_RELEASE,
+  checkWinFsp,
+  isWinFspMissingError,
+  formatWinFspGuidance,
+  installWinFsp,
+} = require("./winfsp.cjs");
 
-module.exports = { binaryPath, nativePath, loadNative, spawn, exec, DeltaboxChildProcess };
+module.exports = {
+  binaryPath,
+  nativePath,
+  loadNative,
+  spawn,
+  exec,
+  DeltaboxChildProcess,
+  WINFSP_RELEASE,
+  checkWinFsp,
+  isWinFspMissingError,
+  formatWinFspGuidance,
+  installWinFsp,
+};

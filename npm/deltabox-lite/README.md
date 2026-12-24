@@ -75,5 +75,35 @@ Linux CB-CoW modes require `/dev/fuse` and `fusermount3` or `fusermount` on the
 host. Deltabox otherwise reports the reason and falls back to `copy-private`
 unless the requested mode is required.
 
+## Windows WinFsp helper (for plugins and CLI)
+
+Windows CB-CoW modes require [WinFsp](https://winfsp.dev/rel/). Because WinFsp
+installs a kernel-mode filesystem driver, installation requires Administrator
+privileges (one UAC prompt if the host is not already elevated, followed by a
+silent install with no wizard and no reboot).
+
+Plugins and Node hosts can detect and install WinFsp programmatically:
+
+```js
+const { checkWinFsp, installWinFsp, isWinFspMissingError } = require('deltabox-lite')
+
+const status = checkWinFsp()
+if (status.required && !status.installed) {
+  const result = await installWinFsp({
+    onProgress: ({ message }) => console.log(message),
+  })
+  if (!result.installed) {
+    throw new Error(`Please install WinFsp from ${status.downloadUrl}`)
+  }
+}
+```
+
+When `startSession()` fails on Windows because WinFsp is absent,
+`isWinFspMissingError(err)` returns `true` so plugins can prompt the user to
+install WinFsp or switch to `copy-private`. During `npm install`, the package's
+non-failing `postinstall` script prints WinFsp setup guidance on Windows when
+WinFsp is missing (set `DELTABOX_AUTO_INSTALL_WINFSP=1` to auto-install during
+provisioning, or `DELTABOX_SKIP_WINFSP_CHECK=1` to silence the check).
+
 See the [deltabox-lite repository](https://github.com/delta-box/deltabox-lite)
 for usage and policy documentation.

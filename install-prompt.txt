@@ -11,9 +11,11 @@ Pi integration: https://github.com/delta-box/pi-deltabox
 
 Detect the operating system, CPU architecture, shell, installed deltabox,
 Node.js/npm, and any DSH or Pi installation. Supported prebuilt targets are
-macOS and Linux on arm64 and x64. Linux prebuilts require glibc 2.39 or newer.
-For CB-CoW, check /dev/fuse and fusermount3 or fusermount on Linux, or an APFS
-project volume on macOS. If the platform is unsupported, report that clearly.
+macOS (arm64, x64), Linux (arm64, x64), and Windows (x64). Linux prebuilts
+require glibc 2.39 or newer.
+For CB-CoW, check /dev/fuse and fusermount3 or fusermount on Linux, an APFS
+project volume on macOS, or WinFsp on Windows (`deltabox setup winfsp --check`).
+If the platform is unsupported, report that clearly.
 Read the current project and integration documentation before choosing a
 fallback. Preserve existing configuration and unrelated project changes.
 
@@ -26,9 +28,18 @@ method; do not run every installer:
 
   npm install --global deltabox-lite
 
-Or download and inspect the official installer, then execute it with sh:
+Or download and inspect the official installer, then execute it:
 
-  https://raw.githubusercontent.com/delta-box/deltabox-lite/main/scripts/install.sh
+  macOS / Linux: https://raw.githubusercontent.com/delta-box/deltabox-lite/main/scripts/install.sh
+  Windows:       https://raw.githubusercontent.com/delta-box/deltabox-lite/main/scripts/install.ps1
+
+On Windows, CB-CoW modes require WinFsp. Check or install it with:
+
+  deltabox setup winfsp
+
+(or `winget install --id WinFsp.WinFsp --exact --silent --accept-package-agreements --accept-source-agreements`;
+installing the WinFsp driver triggers a single Windows UAC prompt if not
+already elevated and works immediately without rebooting).
 
 The installer verifies release checksums and defaults to ~/.local/bin without
 sudo. Add that directory to the current PATH if needed; make any persistent

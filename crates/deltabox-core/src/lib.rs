@@ -61,6 +61,7 @@ mod state_layout;
 pub mod snapshot;
 pub mod stdio;
 pub mod trusted;
+pub mod winfsp;
 pub mod worker;
 #[cfg(windows)]
 pub mod windows;

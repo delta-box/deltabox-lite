@@ -17,11 +17,16 @@
   "engines": {
     "node": ">=18"
   },
+  "scripts": {
+    "postinstall": "node scripts/postinstall.cjs"
+  },
   "files": [
     "index.cjs",
     "child.cjs",
+    "winfsp.cjs",
     "index.d.ts",
     "bin/deltabox.js",
+    "scripts/postinstall.cjs",
     "README.md"
   ],
   "optionalDependencies": {
