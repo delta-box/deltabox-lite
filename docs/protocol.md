@@ -29,7 +29,7 @@ each response is one JSON object per line.
 | `diff.list` | `{session_id, from?, to?}` | `DiffResult` |
 | `changes.commit` | `{session_id, checkpoint?}` | `CommitResult` |
 | `changes.abort` | `{session_id, checkpoint?}` | `AbortResult` |
-| `session.sync` | `{session_id}` | `SyncResult` |
+| `session.merge` | `{session_id, strategy?, paths?}` | `MergeResult` |
 | `review.begin` | `{session_id, kind, label?}` | `ActiveReview` |
 | `review.status` | `{session_id}` | `ActiveReview \| null` |
 | `review.diff` | `{session_id}` | `DiffResult` |
@@ -88,14 +88,21 @@ provider has no mountpoint and does not expose its restartable event helper PID.
 the commit's baseline was fast-forwarded over. Orchestrators must re-verify
 (build/test) after any commit that folded sibling work.
 
-`session.sync` is the losing side of a commit conflict: it advances the
-session's baseline over sibling publications, reports sibling-changed paths
-the session never touched (`stale_paths`), and for each contested path
-materializes a `<path>.deltabox-theirs` copy of the current host content
-inside the session view (`SyncResult` = `{folded_publications, stale_paths,
-conflicts: [{path, host_kind, theirs?}]}`). Merge, remove the theirs file,
-and commit again. Requires `cbcow-private`: through and copy-private
-sessions are rejected with an unsupported-operation error.
+`session.merge` integrates digest-endorsed sibling publications from the host
+into this session's private workspace without modifying the host project:
+uncontested sibling changes are updated into the workspace (`updated`), while
+contested paths are resolved according to `strategy` (`"3way"` default,
+`"ours"`, or `"theirs"`). In `"3way"`, non-overlapping text edits auto-merge
+(`merged`), overlapping text edits write standard conflict markers
+(`<<<<<<< ours` / `=======` / `>>>>>>> theirs`) directly into the file in the
+private workspace (`markers_written: true`), and binary or structural conflicts
+fail closed (`markers_written: false`, resolvable with `"ours"` or `"theirs"`).
+Optional `paths` restricts contested-path merging to the listed paths.
+`MergeResult` = `{folded_publications, updated, merged, conflicts: [{path,
+host_kind, markers_written}]}`. Requires `cbcow-private`: through and
+copy-private sessions are rejected with an unsupported-operation error.
+External (non-deltabox) host edits are never endorsed and continue to fail
+closed on commit.
 
 A commit rejected because the host moved returns error `data` =
 `{"type": "project-conflict", message, conflicts: [{path, host_change}],

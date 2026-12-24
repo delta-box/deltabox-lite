@@ -1033,17 +1033,17 @@ fn kill_helper(status: &Value) {
 // docs/protocol.md: session.sync requires cbcow-private. A through session
 // must be rejected outright -- a silent empty result would mask client bugs.
 #[test]
-fn sync_rejects_through_sessions() {
+fn merge_rejects_through_sessions() {
     if !available() {
         return;
     }
     let project = tempfile::tempdir().unwrap();
     let session = Session::start(project.path());
-    let sync = session.command(["sync", &session.id]);
-    assert!(!sync.status.success());
+    let merge = session.command(["merge", &session.id]);
+    assert!(!merge.status.success());
     assert!(
-        String::from_utf8_lossy(&sync.stderr).contains("requires a cbcow-private session"),
-        "{sync:?}"
+        String::from_utf8_lossy(&merge.stderr).contains("requires a cbcow-private session"),
+        "{merge:?}"
     );
     let stop = session.command(["session", "stop", &session.id]);
     assert!(stop.status.success());

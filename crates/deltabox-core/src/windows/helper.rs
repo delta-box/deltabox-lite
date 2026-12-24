@@ -291,13 +291,8 @@ fn dispatch(engine: &Arc<Mutex<Engine>>, mount: &Mount, method: Method) -> Resul
                 Method::ChangesCommit(p) => {
                     let (checkpoint_id, applied, folded) =
                         if e.manifest.fs_mode == FilesystemMode::CbcowPrivate {
-                            e.commit_private(p.checkpoint.as_deref(), p.ours)?
+                            e.commit_private(p.checkpoint.as_deref())?
                         } else {
-                            if p.ours {
-                                return Err(Error::Unsupported(
-                                    "through mode has no private publications to override".into(),
-                                ));
-                            }
                             let (id, applied) = e.commit(p.checkpoint.as_deref())?;
                             (id, applied, 0)
                         };
@@ -346,7 +341,7 @@ fn dispatch(engine: &Arc<Mutex<Engine>>, mount: &Mount, method: Method) -> Resul
                     }
                     let (checkpoint_id, applied, folded) =
                         if e.manifest.fs_mode == FilesystemMode::CbcowPrivate {
-                            e.commit_private(None, false)?
+                            e.commit_private(None)?
                         } else {
                             let (id, applied) = e.commit(None)?;
                             (id, applied, 0)
@@ -382,7 +377,7 @@ fn dispatch(engine: &Arc<Mutex<Engine>>, mount: &Mount, method: Method) -> Resul
                     e.save()?;
                     serde_json::to_value(review)?
                 }
-                Method::SessionSync(_) => serde_json::to_value(e.sync()?)?,
+                Method::SessionMerge(p) => serde_json::to_value(e.merge(&p)?)?,
                 _ => {
                     return Err(Error::Unsupported(
                         "method is unavailable in Windows filesystem helper".into(),

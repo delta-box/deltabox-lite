@@ -222,6 +222,19 @@ impl State {
         self.manifest.pending_paths.clone()
     }
 
+    pub fn unmark_paths(&mut self, paths: &[String]) -> Result<()> {
+        let mut changed = false;
+        for path in paths {
+            if self.manifest.pending_paths.remove(path) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_manifest()?;
+        }
+        Ok(())
+    }
+
     pub fn live(&self) -> PathBuf {
         match self.manifest.mode {
             Mode::Through => self.project.clone(),
@@ -502,33 +515,60 @@ impl State {
         Ok((target, paths.len()))
     }
 
+    pub fn base_dir(&self) -> PathBuf {
+        self.root.join(BASE_DIR)
+    }
+
+    /// Synchronize an uncontested sibling-changed path from `host` into both
+    /// `LIVE` and `BASE_DIR` without marking it pending, so subsequent commands
+    /// in the sandbox see the integrated codebase while `diff`/`commit` only
+    /// attribute this session's own edits.
+    pub fn sync_uncontested_path(&self, relative: &str, host: &Path) -> Result<()> {
+        let host_path = host.join(relative);
+        let live_path = self.live().join(relative);
+        let base_path = self.root.join(BASE_DIR).join(relative);
+        if host_path.symlink_metadata().is_err() {
+            for target in [&live_path, &base_path] {
+                if let Ok(meta) = fs::symlink_metadata(target) {
+                    if meta.file_type().is_dir() {
+                        fs::remove_dir_all(target)?;
+                    } else {
+                        fs::remove_file(target)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let meta = fs::symlink_metadata(&host_path)?;
+        if meta.file_type().is_file() {
+            let bytes = fs::read(&host_path)?;
+            for target in [&live_path, &base_path] {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(target, &bytes)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn commit(
         &mut self,
         target: Option<u64>,
         endorsed_until: u64,
+        merged_digests: &std::collections::BTreeMap<String, String>,
     ) -> Result<(u64, Vec<crate::publog::PublogChange>)> {
         if let Some(target) = target {
             self.abort(Some(target))?;
         }
-        // `.deltabox-theirs` drafts that `sync` materialized stay in the live
-        // view for the agent to merge against, but never cross into the host or
-        // the accepted baseline: dropping them from the publish set here excludes
-        // them from staging, both applies (host and base), and the publog at once.
-        // `pending_paths` itself is cleared below, so they simply stop being
-        // pending — they are not deleted from the working tree.
-        let paths: BTreeSet<String> = self
-            .manifest
-            .pending_paths
-            .iter()
-            .filter(|path| crate::publog::is_publishable(path.as_str()))
-            .cloned()
-            .collect();
+        let paths: BTreeSet<String> = self.manifest.pending_paths.iter().cloned().collect();
         if self.manifest.mode == Mode::Private {
             validate_paths(
                 &self.root.join(BASE_DIR),
                 &self.project,
                 &paths,
                 endorsed_until,
+                merged_digests,
             )?;
         }
         // Describe what this commit publishes while the trees are still
@@ -1127,14 +1167,13 @@ fn validate_paths(
     host: &Path,
     paths: &BTreeSet<String>,
     endorsed_until: u64,
+    merged_digests: &std::collections::BTreeMap<String, String>,
 ) -> Result<()> {
     // Digests of publications this session has ACKNOWLEDGED (its publog
-    // cursor covers them, i.e. it synced or started after they landed). A
-    // mismatching host file whose content is such a publication is accepted
-    // baseline movement. Publications past the cursor stay conflicts: the
-    // session has not seen them, so first-committer-wins must hold. Anything
-    // without a digest match (dirs, symlinks, strangers) fails closed.
-    let mut endorsed = std::collections::BTreeMap::new();
+    // cursor covers them, or `session.merge` explicitly endorsed that path's
+    // host digest). Anything without a digest match (dirs, symlinks, strangers)
+    // fails closed.
+    let mut endorsed = merged_digests.clone();
     for entry in crate::publog::entries_since(host, 0)? {
         if entry.seq > endorsed_until {
             continue;
@@ -1779,7 +1818,7 @@ mod tests {
             reopened.index.as_ref().unwrap().entries.get("a.txt"),
             Some(&Entry::read(&project.path().join("a.txt")).unwrap())
         );
-        reopened.commit(None, 0).unwrap();
+        reopened.commit(None, 0, &Default::default()).unwrap();
         assert_eq!(reopened.manifest.index_generation, base_generation);
         assert_eq!(
             reopened.manifest.index_deltas,
@@ -1856,7 +1895,7 @@ mod tests {
             fs::read_to_string(project.path().join("a.txt")).unwrap(),
             "v1"
         );
-        state.commit(None, 0).unwrap();
+        state.commit(None, 0, &Default::default()).unwrap();
         fs::write(project.path().join("a.txt"), "pending").unwrap();
         state.mark_paths(["a.txt".into()]).unwrap();
         state.abort(None).unwrap();
@@ -1882,7 +1921,7 @@ mod tests {
         );
         fs::write(state.live().join("a.txt"), "committed").unwrap();
         state.mark_paths(["a.txt".into()]).unwrap();
-        state.commit(None, 0).unwrap();
+        state.commit(None, 0, &Default::default()).unwrap();
         assert_eq!(
             fs::read_to_string(project.path().join("a.txt")).unwrap(),
             "committed"
@@ -1900,7 +1939,7 @@ mod tests {
         state
             .mark_paths(["a.txt".into(), "peer.txt".into()])
             .unwrap();
-        state.commit(None, 0).unwrap();
+        state.commit(None, 0, &Default::default()).unwrap();
         fs::remove_file(project.path().join("a.txt")).unwrap();
         fs::remove_file(project.path().join("peer.txt")).unwrap();
         state
@@ -2457,7 +2496,7 @@ mod tests {
         fs::write(project.path().join("a.txt"), "three").unwrap();
         state.mark_paths(["a.txt".into()]).unwrap();
 
-        state.commit(Some(one), 0).unwrap();
+        state.commit(Some(one), 0, &Default::default()).unwrap();
         assert_eq!(
             fs::read_to_string(project.path().join("a.txt")).unwrap(),
             "one"

@@ -208,39 +208,16 @@ pub(crate) fn entries_since(project: &Path, after: u64) -> Result<Vec<PublogEntr
     Ok(entries)
 }
 
-/// Reserved suffix for the private "theirs" merge draft that `session.sync`
-/// materializes for a contested path: a copy of the sibling's published
-/// version, dropped into the losing session's private view so the agent can
-/// diff and merge against it. Like the `.deltabox` state directory, it is a
-/// tool-owned artifact, never part of the project.
-pub(crate) const THEIRS_DRAFT_SUFFIX: &str = ".deltabox-theirs";
-
-/// Whether a touched path may be published to the host project. Excludes the
-/// private `.deltabox-theirs` merge drafts: they exist only for the agent to
-/// merge against inside the session, and publishing them would litter the real
-/// project with copies of the sibling's version (patch `.orig` residue, but
-/// worse — it also doubles the publication set on a wide conflict). The draft
-/// stays in the private view; this only gates the crossing into the host.
-/// Mirrors the existing `.deltabox` ignore rule, matched on the final segment
-/// so drafts at any depth are caught.
-pub(crate) fn is_publishable(path: &str) -> bool {
-    !Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(THEIRS_DRAFT_SUFFIX))
-}
-
 /// Files above this size publish without a digest. An absent digest fails
 /// closed — the path conflicts exactly as it did before the publication log
 /// existed — so the cap trades commit-time cost for endorsement coverage:
 /// only digest-carrying paths can be recognized as sibling publications and
-/// resolved in-lock by the `ours` policy. With hardware SHA-256 (the sha2
-/// `asm` feature) a boundary-sized commit measures ~32ms p50 — slightly
-/// below what the old 4 MiB cap cost with software hashing (~38ms) — so
-/// this is 4x the coverage inside the same time budget. The content is
-/// still read and hashed twice (publog digest plus the accepted-index
-/// fingerprint); deduplicating those two sites is the next lever if the
-/// cap should rise again.
+/// merged by `session.merge`. With hardware SHA-256 (the sha2 `asm` feature)
+/// a boundary-sized commit measures ~32ms p50 — slightly below what the old
+/// 4 MiB cap cost with software hashing (~38ms) — so this is 4x the coverage
+/// inside the same time budget. The content is still read and hashed twice
+/// (publog digest plus the accepted-index fingerprint); deduplicating those
+/// two sites is the next lever if the cap should rise again.
 pub(crate) const DIGEST_CAP_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Capped digest for publog entries; None when the file exceeds the cap.

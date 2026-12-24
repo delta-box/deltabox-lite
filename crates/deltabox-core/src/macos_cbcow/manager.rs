@@ -684,27 +684,28 @@ impl Manager {
         )
     }
 
-    pub fn sync(&self, session_id: &str) -> Result<crate::protocol::SyncResult> {
-        let _lock = self.lock(session_id)?;
-        self.running_meta(session_id)?;
-        let record = self.record(session_id)?;
+    pub fn merge(
+        &self,
+        params: crate::protocol::MergeParams,
+    ) -> Result<crate::protocol::MergeResult> {
+        let _lock = self.lock(&params.session_id)?;
+        self.running_meta(&params.session_id)?;
+        let record = self.record(&params.session_id)?;
         let mut state = self.open_state(&record)?;
-        let empty = crate::protocol::SyncResult {
+        let empty = crate::protocol::MergeResult {
             folded_publications: 0,
-            stale_paths: Vec::new(),
+            updated: Vec::new(),
+            merged: Vec::new(),
             conflicts: Vec::new(),
         };
         if state.status().mode != Mode::Private {
-            // Through mode has no private baseline: its view is the host.
-            // docs/protocol.md declares sync cbcow-private only, so reject
-            // loudly instead of masking misdirected client calls.
             return Err(Error::Unsupported(
-                "session.sync requires a cbcow-private session".into(),
+                "session.merge requires a cbcow-private session".into(),
             ));
         }
         let _publish =
             Lock::acquire(&crate::state_layout::publish_lock_path(&self.project)?)?;
-        let seen = fs::read_to_string(self.store(session_id).join("publog.seq"))
+        let seen = fs::read_to_string(self.store(&params.session_id).join("publog.seq"))
             .ok()
             .and_then(|raw| raw.trim().parse().ok())
             .unwrap_or(0);
@@ -712,51 +713,204 @@ impl Manager {
         if entries.is_empty() {
             return Ok(empty);
         }
-        let mine = state.pending_set();
-        let mut latest: std::collections::BTreeMap<String, crate::publog::PublogChange> =
+        let mut endorsed_map = self.load_merged_digests(&params.session_id);
+        let mut latest_changes: std::collections::BTreeMap<String, crate::publog::PublogChange> =
+            std::collections::BTreeMap::new();
+        let mut latest_digests: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
         for entry in &entries {
             for change in &entry.changes {
-                latest.insert(change.path.clone(), change.clone());
+                latest_changes.insert(change.path.clone(), change.clone());
+            }
+            for (path, digest) in &entry.digests {
+                latest_digests.insert(path.clone(), digest.clone());
             }
         }
-        let mut stale_paths = Vec::new();
-        let mut conflicts = Vec::new();
+        let filter: Option<std::collections::BTreeSet<&str>> = (!params.paths.is_empty())
+            .then(|| params.paths.iter().map(String::as_str).collect());
+
         let stream = self.prepare_events(&mut state, true)?;
-        for (path, change) in &latest {
-            if !mine.contains(path) {
-                stale_paths.push(path.clone());
-                continue;
-            }
+        let mine = state.pending_set();
+        let mut updated = Vec::new();
+        let mut merged = Vec::new();
+        let mut conflicts = Vec::new();
+        let mut has_unresolved = false;
+
+        for (path, change) in &latest_changes {
             let host_path = self.project.join(path);
-            let theirs = if host_path.is_file() {
-                let theirs_rel = format!("{path}{}", crate::publog::THEIRS_DRAFT_SUFFIX);
-                let target = state.live().join(&theirs_rel);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(target, fs::read(&host_path)?)?;
-                Some(theirs_rel)
+            let host_meta = fs::symlink_metadata(&host_path).ok();
+            let host_is_file = host_meta.as_ref().is_some_and(|m| m.file_type().is_file());
+            let host_digest = if host_is_file {
+                Some(crate::publog::file_digest(&host_path)?)
             } else {
                 None
             };
-            conflicts.push(crate::protocol::SyncConflict {
-                path: path.clone(),
-                host_kind: change.kind,
-                theirs,
-            });
+            // Verify sibling endorsement: never endorse a subsequent external edit.
+            let sibling_verified = if host_is_file {
+                host_digest
+                    .as_ref()
+                    .is_some_and(|d| latest_digests.get(path) == Some(d))
+            } else if change.kind == crate::changeset::ChangeKind::Deleted {
+                host_meta.is_none()
+            } else {
+                false
+            };
+
+            if !mine.contains(path) {
+                if sibling_verified {
+                    state.sync_uncontested_path(path, &self.project)?;
+                    updated.push(path.clone());
+                }
+                continue;
+            }
+
+            if let Some(ref d) = host_digest {
+                if endorsed_map.get(path) == Some(d) {
+                    continue;
+                }
+            }
+
+            if let Some(ref set) = filter {
+                if !set.contains(path.as_str()) {
+                    has_unresolved = true;
+                    continue;
+                }
+            }
+
+            if !sibling_verified {
+                has_unresolved = true;
+                conflicts.push(crate::protocol::MergeConflict {
+                    path: path.clone(),
+                    host_kind: change.kind,
+                    markers_written: false,
+                });
+                continue;
+            }
+
+            let live_path = state.live().join(path);
+            match params.strategy {
+                crate::protocol::MergeStrategy::Ours => {
+                    if let Some(digest) = host_digest {
+                        endorsed_map.insert(path.clone(), digest);
+                    }
+                    merged.push(path.clone());
+                }
+                crate::protocol::MergeStrategy::Theirs => {
+                    if change.kind == crate::changeset::ChangeKind::Deleted || !host_is_file {
+                        if let Ok(meta) = fs::symlink_metadata(&live_path) {
+                            if meta.file_type().is_dir() {
+                                fs::remove_dir_all(&live_path)?;
+                            } else {
+                                fs::remove_file(&live_path)?;
+                            }
+                        }
+                    } else {
+                        if let Some(parent) = live_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&live_path, fs::read(&host_path)?)?;
+                    }
+                    if let Some(digest) = host_digest {
+                        endorsed_map.insert(path.clone(), digest);
+                    }
+                    merged.push(path.clone());
+                }
+                crate::protocol::MergeStrategy::ThreeWay => {
+                    let live_is_file = fs::symlink_metadata(&live_path)
+                        .ok()
+                        .is_some_and(|m| m.file_type().is_file());
+                    let base_path = state.base_dir().join(path);
+                    let base_bytes = match fs::symlink_metadata(&base_path) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+                        Ok(m) if m.file_type().is_file() => Some(fs::read(&base_path)?),
+                        _ => None,
+                    };
+                    if host_is_file && live_is_file {
+                        if let Some(base_bytes) = base_bytes {
+                            let ours_bytes = fs::read(&live_path)?;
+                            let theirs_bytes = fs::read(&host_path)?;
+                            match crate::merge::merge_bytes(
+                                &base_bytes,
+                                &ours_bytes,
+                                &theirs_bytes,
+                                crate::merge::DEFAULT_OURS_LABEL,
+                                crate::merge::DEFAULT_THEIRS_LABEL,
+                            ) {
+                                Ok(crate::merge::MergeOutcome::Clean(bytes)) => {
+                                    fs::write(&live_path, bytes)?;
+                                    if let Some(digest) = host_digest {
+                                        endorsed_map.insert(path.clone(), digest);
+                                    }
+                                    merged.push(path.clone());
+                                    continue;
+                                }
+                                Ok(crate::merge::MergeOutcome::Conflict(marked)) => {
+                                    fs::write(&live_path, marked)?;
+                                    if let Some(digest) = host_digest {
+                                        endorsed_map.insert(path.clone(), digest);
+                                    }
+                                    conflicts.push(crate::protocol::MergeConflict {
+                                        path: path.clone(),
+                                        host_kind: change.kind,
+                                        markers_written: true,
+                                    });
+                                    continue;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    has_unresolved = true;
+                    conflicts.push(crate::protocol::MergeConflict {
+                        path: path.clone(),
+                        host_kind: change.kind,
+                        markers_written: false,
+                    });
+                }
+            }
         }
+
         self.finish_events(&mut state, &stream, true)?;
-        let head = crate::publog::head_seq(&self.project)?;
-        fs::write(
-            self.store(session_id).join("publog.seq"),
-            format!("{head}\n"),
-        )?;
-        Ok(crate::protocol::SyncResult {
+        state.unmark_paths(&updated)?;
+        self.save_merged_digests(&params.session_id, &endorsed_map)?;
+        if !has_unresolved {
+            let head = crate::publog::head_seq(&self.project)?;
+            fs::write(
+                self.store(&params.session_id).join("publog.seq"),
+                format!("{head}\n"),
+            )?;
+        }
+        Ok(crate::protocol::MergeResult {
             folded_publications: entries.len() as u64,
-            stale_paths,
+            updated,
+            merged,
             conflicts,
         })
+    }
+
+    fn merged_digests_path(&self, session_id: &str) -> PathBuf {
+        self.store(session_id).join("merged-digests.json")
+    }
+
+    fn load_merged_digests(&self, session_id: &str) -> std::collections::BTreeMap<String, String> {
+        fs::read_to_string(self.merged_digests_path(session_id))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_merged_digests(
+        &self,
+        session_id: &str,
+        digests: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        let path = self.merged_digests_path(session_id);
+        if digests.is_empty() {
+            let _ = fs::remove_file(path);
+        } else {
+            fs::write(path, serde_json::to_vec(digests)?)?;
+        }
+        Ok(())
     }
 
     /// Register exact paths already written through the trusted mountpoint.
@@ -879,12 +1033,13 @@ impl Manager {
         let tracker = self.prepare_events(&mut state, true)?;
         self.enforce_storage_limit(&meta, &state)?;
         let (seen, folded) = self.publog_cursor(&params.session_id)?;
-        let endorsed_until = endorsement_bound(&params, seen);
-        let result = state.commit(target, endorsed_until)?;
+        let merged_digests = self.load_merged_digests(&params.session_id);
+        let result = state.commit(target, seen, &merged_digests)?;
         self.finish_events(&mut state, &tracker, false)?;
         let (id, published) = result;
         let applied = published.len();
         self.record_publication(&params.session_id, &published)?;
+        self.save_merged_digests(&params.session_id, &Default::default())?;
         self.save_review(&params.session_id, None)?;
         self.append(&record, &params.session_id, JournalKind::Commit, None)?;
         Ok(CommitResult {
@@ -1064,7 +1219,6 @@ impl Manager {
                 CommitParams {
                     session_id: session_id.into(),
                     checkpoint: None,
-                    ours: false,
                 },
             );
         }
@@ -1074,7 +1228,6 @@ impl Manager {
         self.commit_locked(CommitParams {
             session_id: session_id.into(),
             checkpoint: None,
-            ours: false,
         })
     }
 
@@ -1291,10 +1444,11 @@ impl Manager {
         crate::test_hooks::maybe_pause("publish_lock_held");
         let target = parse_checkpoint(params.checkpoint.as_deref())?;
         let (seen, folded) = self.publog_cursor(&params.session_id)?;
-        let endorsed_until = endorsement_bound(&params, seen);
-        let (id, published) = session.state.commit(target, endorsed_until)?;
+        let merged_digests = self.load_merged_digests(&params.session_id);
+        let (id, published) = session.state.commit(target, seen, &merged_digests)?;
         let applied = published.len();
         self.record_publication(&params.session_id, &published)?;
+        self.save_merged_digests(&params.session_id, &Default::default())?;
         session.review = None;
         self.save_review(&params.session_id, None)?;
         session.append(&params.session_id, JournalKind::Commit, None)?;
@@ -1728,20 +1882,6 @@ fn info_from_stopped(meta: SessionMeta) -> SessionInfo {
         checkpoint_count: 0,
         pending_changes: 0,
         filesystem: meta.filesystem,
-    }
-}
-
-/// The endorsement bound is normally the session's own publog cursor: only
-/// publications it has acknowledged may move the baseline, so
-/// first-committer-wins holds. The pre-declared `ours` policy waives that
-/// acknowledgement inside the same lock window — every digest-endorsed sibling
-/// publication is accepted and overridden, while stranger changes keep
-/// failing closed.
-fn endorsement_bound(params: &CommitParams, seen: u64) -> u64 {
-    if params.ours {
-        u64::MAX
-    } else {
-        seen
     }
 }
 

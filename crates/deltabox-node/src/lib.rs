@@ -333,20 +333,21 @@ pub struct NativeDiffResult {
 }
 
 #[napi(object)]
-pub struct NativeSyncConflict {
+pub struct NativeMergeConflict {
     pub path: String,
     #[napi(js_name = "host_kind")]
     pub host_kind: String,
-    pub theirs: Option<String>,
+    #[napi(js_name = "markers_written")]
+    pub markers_written: bool,
 }
 
 #[napi(object)]
-pub struct NativeSyncResult {
+pub struct NativeMergeResult {
     #[napi(js_name = "folded_publications")]
     pub folded_publications: f64,
-    #[napi(js_name = "stale_paths")]
-    pub stale_paths: Vec<String>,
-    pub conflicts: Vec<NativeSyncConflict>,
+    pub updated: Vec<String>,
+    pub merged: Vec<String>,
+    pub conflicts: Vec<NativeMergeConflict>,
 }
 
 #[napi(object)]
@@ -783,7 +784,6 @@ impl NativeDeltabox {
                 .commit(CommitParams {
                     session_id,
                     checkpoint,
-                    ours: false,
                 })
                 .map(commit_result)
                 .map_err(native_error)
@@ -860,20 +860,42 @@ impl NativeDeltabox {
     }
 
     #[napi]
-    pub async fn sync(&self, session_id: String) -> napi::Result<NativeSyncResult> {
+    pub async fn merge(
+        &self,
+        session_id: String,
+        strategy: Option<String>,
+        paths: Option<Vec<String>>,
+    ) -> napi::Result<NativeMergeResult> {
+        let strategy = match strategy.as_deref() {
+            None | Some("3way") => deltabox_core::protocol::MergeStrategy::ThreeWay,
+            Some("ours") => deltabox_core::protocol::MergeStrategy::Ours,
+            Some("theirs") => deltabox_core::protocol::MergeStrategy::Theirs,
+            Some(other) => {
+                return Err(napi::Error::from_reason(format!(
+                    "unsupported merge strategy: {other}"
+                )));
+            }
+        };
         let coordinator = Arc::clone(&self.coordinator);
         run_blocking(move || {
-            let result = coordinator.sync(&session_id).map_err(native_error)?;
-            Ok(NativeSyncResult {
+            let result = coordinator
+                .merge(deltabox_core::protocol::MergeParams {
+                    session_id,
+                    strategy,
+                    paths: paths.unwrap_or_default(),
+                })
+                .map_err(native_error)?;
+            Ok(NativeMergeResult {
                 folded_publications: result.folded_publications as f64,
-                stale_paths: result.stale_paths,
+                updated: result.updated,
+                merged: result.merged,
                 conflicts: result
                     .conflicts
                     .into_iter()
-                    .map(|conflict| NativeSyncConflict {
+                    .map(|conflict| NativeMergeConflict {
                         path: conflict.path,
                         host_kind: change_kind(conflict.host_kind),
-                        theirs: conflict.theirs,
+                        markers_written: conflict.markers_written,
                     })
                     .collect(),
             })

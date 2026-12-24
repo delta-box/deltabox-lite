@@ -285,9 +285,9 @@ fn skipped_review_keeps_the_earliest_scope_and_aborts_everything() {
 }
 
 #[test]
-fn copy_private_rejects_sync_and_keeps_work_when_stopped() {
+fn copy_private_rejects_merge_and_keeps_work_when_stopped() {
     let s = Session::start(&[("a.txt", "v1")]);
-    assert!(s.failure(&["sync"], &[]).contains("session.sync requires a cbcow-private session"));
+    assert!(s.failure(&["merge"], &[]).contains("session.merge requires a cbcow-private session"));
     s.write("a.txt", "v2");
     let stopped = s.action(&["session", "stop"], &[]);
     assert_eq!(stopped["status"], "stopped");

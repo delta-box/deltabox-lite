@@ -231,7 +231,7 @@ fn killed_private_owner_is_adopted_and_its_work_committed() {
 
     // The user chose commit: the dead owner's work reaches the host.
     assert!(adopter.adopt(&id).unwrap().pending_changes >= 1);
-    adopter.commit(CommitParams { session_id: id.clone(), checkpoint: None, ours: false }).unwrap();
+    adopter.commit(CommitParams { session_id: id.clone(), checkpoint: None }).unwrap();
     adopter.stop(&id).unwrap();
     assert_eq!(fs::read(project.join("agent.txt")).unwrap(), b"work in progress");
     assert!(adopter.orphaned_sessions().unwrap().is_empty());
@@ -249,7 +249,7 @@ fn killed_copy_private_owner_is_adopted_and_its_work_committed() {
     let _cleanup = Cleanup(&adopter, vec![id.clone()]);
     assert_eq!(adopter.orphaned_sessions().unwrap(), vec![id.clone()]);
     assert_eq!(adopter.adopt(&id).unwrap().pending_changes, 1);
-    adopter.commit(CommitParams { session_id: id.clone(), checkpoint: None, ours: false }).unwrap();
+    adopter.commit(CommitParams { session_id: id.clone(), checkpoint: None }).unwrap();
     adopter.stop(&id).unwrap();
     assert_eq!(fs::read(project.join("agent.txt")).unwrap(), b"work in progress");
 }

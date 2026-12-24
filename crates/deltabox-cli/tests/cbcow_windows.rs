@@ -475,17 +475,15 @@ fn private_siblings(durable: bool) {
 
     ours.write("b.txt", "overlap");
     assert!(ours.failure(&["commit"], &[]).contains("host paths changed"));
-    let sync = ours.action(&["sync"], &[]);
-    assert_eq!(sync["conflicts"][0]["path"], "b.txt");
-    assert_eq!(fs::read(view.join("b.txt.deltabox-theirs")).unwrap(), b"sibling");
+    let merge = ours.action(&["merge"], &["--strategy", "ours"]);
+    assert_eq!(merge["merged"][0], "b.txt");
     ours.commit();
     assert_eq!(ours.host("b.txt"), b"overlap");
-    assert!(!ours.project.join("b.txt.deltabox-theirs").exists());
 }
 
 #[test]
 #[ignore = "requires native MXC PSEC and WinFsp for CB-CoW; run explicitly on a supported Windows host"]
-fn private_helper_restart_keeps_work_and_commit_ours_still_rejects_external_edits() {
+fn private_helper_restart_keeps_work_and_merge_still_rejects_external_edits() {
     let (s, _) = Session::start("cbcow-private", false, &[("a.txt", "old")]);
     s.write("a.txt", "accepted");
     s.commit();
@@ -496,9 +494,10 @@ fn private_helper_restart_keeps_work_and_commit_ours_still_rejects_external_edit
     let view = PathBuf::from(s.status()["mountpoint"].as_str().unwrap());
     assert_eq!(fs::read(view.join("a.txt")).unwrap(), b"accepted");
 
-    // `--ours` may override recorded sibling content, never unrecognized external edits.
+    // `merge --strategy ours` may endorse recorded sibling content, never unrecognized external edits.
     fs::write(s.project.join("a.txt"), b"external").unwrap();
     s.write("a.txt", "should conflict");
-    assert!(!s.raw(&s.args(&["commit"], &["--ours"])).status.success());
+    let _ = s.action(&["merge"], &["--strategy", "ours"]);
+    assert!(!s.raw(&s.args(&["commit"], &[])).status.success());
     s.abort(None);
 }

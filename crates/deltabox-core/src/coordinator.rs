@@ -506,17 +506,17 @@ impl SessionCoordinator {
         }
     }
 
-    pub fn sync(&self, session_id: &str) -> Result<crate::protocol::SyncResult> {
-        match self.route(session_id)? {
+    pub fn merge(&self, params: crate::protocol::MergeParams) -> Result<crate::protocol::MergeResult> {
+        match self.route(&params.session_id)? {
             Route::CopyPrivate(_) => Err(crate::error::Error::Unsupported(
-                "session.sync requires a cbcow-private session".into(),
+                "session.merge requires a cbcow-private session".into(),
             )),
             #[cfg(target_os = "linux")]
-            Route::Cbcow(manager) => manager.sync(session_id),
+            Route::Cbcow(manager) => manager.merge(params),
             #[cfg(target_os = "macos")]
-            Route::MacosCbcow(manager) => manager.sync(session_id),
+            Route::MacosCbcow(manager) => manager.merge(params),
             #[cfg(windows)]
-            Route::WindowsCbcow(manager) => manager.sync(session_id),
+            Route::WindowsCbcow(manager) => manager.merge(params),
         }
     }
 

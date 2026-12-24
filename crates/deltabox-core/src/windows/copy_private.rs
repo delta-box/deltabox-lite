@@ -1404,7 +1404,6 @@ impl Session {
             &next,
             &changes,
             &publication,
-            false,
             &check,
         ) {
             // Settle the host now rather than at some later operation: finish
