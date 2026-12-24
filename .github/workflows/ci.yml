@@ -73,3 +73,54 @@ jobs:
           -- --test-threads=1 ${{ matrix.ignored_tests }}
       - if: runner.os == 'Windows'
         run: cargo check -p deltabox-node
+
+  winfsp-npm-setup:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Node WinFsp unit tests
+        shell: pwsh
+        run: node --test npm/deltabox-lite/tests/winfsp.test.mjs
+      - name: Verify clean Windows detects WinFsp as missing and CI postinstall skips auto-install
+        shell: pwsh
+        run: |
+          node -e "
+            const assert = require('node:assert/strict');
+            const { checkWinFsp } = require('./npm/deltabox-lite/index.cjs');
+            const before = checkWinFsp();
+            console.log('Before install:', before);
+            assert.equal(before.required, true);
+            assert.equal(before.installed, false);
+          "
+          node npm/deltabox-lite/scripts/postinstall.cjs
+          node -e "
+            const assert = require('node:assert/strict');
+            const { checkWinFsp } = require('./npm/deltabox-lite/index.cjs');
+            assert.equal(checkWinFsp().installed, false, 'CI=true should skip auto-install');
+          "
+      - name: Verify non-CI postinstall auto-installs WinFsp silently on real Windows
+        shell: pwsh
+        run: |
+          $env:CI = ""
+          $env:GITHUB_ACTIONS = ""
+          $env:CONTINUOUS_INTEGRATION = ""
+          node npm/deltabox-lite/scripts/postinstall.cjs
+          node -e "
+            const assert = require('node:assert/strict');
+            const fs = require('node:fs');
+            const { checkWinFsp, installWinFsp } = require('./npm/deltabox-lite/index.cjs');
+            const after = checkWinFsp();
+            console.log('After auto-install:', after);
+            assert.equal(after.installed, true, 'WinFsp should be installed after postinstall');
+            assert.ok(after.dllPath && fs.existsSync(after.dllPath), 'WinFsp DLL should exist on disk');
+            installWinFsp().then((res) => {
+              console.log('Idempotent check:', res);
+              assert.equal(res.installed, true);
+              assert.equal(res.alreadyInstalled, true);
+              assert.equal(res.method, 'existing');
+            });
+          "
