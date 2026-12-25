@@ -251,12 +251,18 @@ pub fn landlock_abi() -> i64 {
     abi.max(0)
 }
 
-/// Protections b15389a downgrades to best-effort, keyed by the ABI that
+/// Protections downgraded to best-effort, keyed by the Landlock ABI that
 /// first enforces them; anything the kernel cannot enforce is reported in
 /// SessionInfo instead of silently dropped.
 pub fn degraded_protections() -> Option<Vec<String>> {
-    let abi = landlock_abi();
+    degraded_protections_for_abi(landlock_abi())
+}
+
+fn degraded_protections_for_abi(abi: i64) -> Option<Vec<String>> {
     let mut degraded = Vec::new();
+    if abi < 4 {
+        degraded.push("net-tcp".to_string());
+    }
     if abi < 5 {
         degraded.push("fs-ioctl-dev".to_string());
     }
@@ -280,6 +286,7 @@ fn build_sandbox(spec: &SessionSpec) -> Result<sandlock_core::sandbox::SandboxBu
     std::fs::create_dir_all(&sandbox_tmp)?;
     let mut builder = Sandbox::builder()
         .name(sandbox_name)
+        .allow_degraded(Protection::NetTcp)
         .allow_degraded(Protection::FsIoctlDev)
         .allow_degraded(Protection::SignalScope)
         .allow_degraded(Protection::AbstractUnixSocketScope)
@@ -480,5 +487,54 @@ mod tests {
         };
         let sandbox = build_sandbox(&spec).unwrap().build().unwrap();
         assert!(!sandbox.fs_denied.contains(&project));
+    }
+
+    #[test]
+    fn degraded_protections_match_landlock_abi_floors() {
+        assert_eq!(
+            degraded_protections_for_abi(3),
+            Some(vec![
+                "net-tcp".to_string(),
+                "fs-ioctl-dev".to_string(),
+                "signal-scope".to_string(),
+                "abstract-unix-socket-scope".to_string(),
+            ])
+        );
+        assert_eq!(
+            degraded_protections_for_abi(4),
+            Some(vec![
+                "fs-ioctl-dev".to_string(),
+                "signal-scope".to_string(),
+                "abstract-unix-socket-scope".to_string(),
+            ])
+        );
+        assert_eq!(
+            degraded_protections_for_abi(5),
+            Some(vec![
+                "signal-scope".to_string(),
+                "abstract-unix-socket-scope".to_string(),
+            ])
+        );
+        assert_eq!(degraded_protections_for_abi(6), None);
+    }
+
+    #[test]
+    fn sandbox_allows_degrading_net_tcp_for_abi_v3() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir_all(&project).unwrap();
+        let spec = SessionSpec {
+            project,
+            host_project: None,
+            store_dir: runtime,
+            policy: Policy::default_agent(),
+            resolved_deny_paths: None,
+        };
+        let sandbox = build_sandbox(&spec).unwrap().build().unwrap();
+        assert_eq!(
+            sandbox.protection_policy.state(Protection::NetTcp),
+            sandlock_core::ProtectionState::Degradable
+        );
     }
 }
