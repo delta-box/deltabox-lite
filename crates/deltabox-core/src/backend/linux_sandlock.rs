@@ -54,6 +54,7 @@ impl SandboxBackend for SandlockBackend {
             return Err(Error::SessionExists(session_id.to_string()));
         }
         spec.policy.validate()?;
+        check_network_policy_supported(&spec.policy)?;
         self.sessions.insert(session_id.to_string(), spec.clone());
         Ok(())
     }
@@ -251,12 +252,18 @@ pub fn landlock_abi() -> i64 {
     abi.max(0)
 }
 
-/// Protections b15389a downgrades to best-effort, keyed by the ABI that
+/// Protections downgraded to best-effort, keyed by the Landlock ABI that
 /// first enforces them; anything the kernel cannot enforce is reported in
 /// SessionInfo instead of silently dropped.
 pub fn degraded_protections() -> Option<Vec<String>> {
-    let abi = landlock_abi();
+    degraded_protections_for_abi(landlock_abi())
+}
+
+fn degraded_protections_for_abi(abi: i64) -> Option<Vec<String>> {
     let mut degraded = Vec::new();
+    if abi < 4 {
+        degraded.push("net-tcp".to_string());
+    }
     if abi < 5 {
         degraded.push("fs-ioctl-dev".to_string());
     }
@@ -265,6 +272,43 @@ pub fn degraded_protections() -> Option<Vec<String>> {
         degraded.push("abstract-unix-socket-scope".to_string());
     }
     (!degraded.is_empty()).then_some(degraded)
+}
+
+/// Whether `policy`'s network rules still hold without Landlock TCP hooks
+/// (Landlock ABI v4+). `AllowAudit` imposes no TCP restriction, and a
+/// non-empty `Allowlist` (or `allow_approval`, which routes every command
+/// through a loopback proxy allowlist) is enforced by sandlock's seccomp
+/// supervisor. `DenyAll` and an empty static `Allowlist` rely solely on
+/// Landlock `NetTcp` in `sandlock-core` and must stay strict / fail closed.
+pub(crate) fn policy_allows_degraded_net_tcp(policy: &Policy) -> bool {
+    match policy.network.mode {
+        NetworkMode::AllowAudit => true,
+        NetworkMode::DenyAll => false,
+        NetworkMode::Allowlist => !policy.network.allow.is_empty() || policy.network.allow_approval,
+    }
+}
+
+/// Fail closed when the running kernel lacks Landlock ABI v4 (`NetTcp`) and
+/// the session's network policy relies on Landlock for TCP denial.
+pub fn check_network_policy_supported(policy: &Policy) -> Result<()> {
+    check_network_policy_supported_for_abi(policy, landlock_abi())
+}
+
+fn check_network_policy_supported_for_abi(policy: &Policy, abi: i64) -> Result<()> {
+    if abi < 4 && !policy_allows_degraded_net_tcp(policy) {
+        let detail = match policy.network.mode {
+            NetworkMode::DenyAll => "network mode `deny_all`",
+            NetworkMode::Allowlist => {
+                "network mode `allowlist` with an empty allowlist (and `allow_approval = false`)"
+            }
+            NetworkMode::AllowAudit => unreachable!(),
+        };
+        return Err(Error::Unsupported(format!(
+            "{detail} requires Linux Landlock ABI v4+ for TCP enforcement \
+             (running kernel reports ABI v{abi}); refusing to start fail-open"
+        )));
+    }
+    Ok(())
 }
 
 /// The sandbox configuration a session's policy asks for. The caller adds the
@@ -293,6 +337,9 @@ fn build_sandbox(spec: &SessionSpec) -> Result<sandlock_core::sandbox::SandboxBu
         .fs_read("/tmp")
         .fs_read_if_exists("/lib64")
         .fs_read_if_exists("/usr/local");
+    if policy_allows_degraded_net_tcp(&spec.policy) {
+        builder = builder.allow_degraded(Protection::NetTcp);
+    }
     match spec.policy.network.mode {
         NetworkMode::AllowAudit => {
             builder = builder.net_allow("*");
@@ -480,5 +527,124 @@ mod tests {
         };
         let sandbox = build_sandbox(&spec).unwrap().build().unwrap();
         assert!(!sandbox.fs_denied.contains(&project));
+    }
+
+    #[test]
+    fn degraded_protections_match_landlock_abi_floors() {
+        assert_eq!(
+            degraded_protections_for_abi(3),
+            Some(vec![
+                "net-tcp".to_string(),
+                "fs-ioctl-dev".to_string(),
+                "signal-scope".to_string(),
+                "abstract-unix-socket-scope".to_string(),
+            ])
+        );
+        assert_eq!(
+            degraded_protections_for_abi(4),
+            Some(vec![
+                "fs-ioctl-dev".to_string(),
+                "signal-scope".to_string(),
+                "abstract-unix-socket-scope".to_string(),
+            ])
+        );
+        assert_eq!(
+            degraded_protections_for_abi(5),
+            Some(vec![
+                "signal-scope".to_string(),
+                "abstract-unix-socket-scope".to_string(),
+            ])
+        );
+        assert_eq!(degraded_protections_for_abi(6), None);
+    }
+
+    #[test]
+    fn sandbox_degrades_net_tcp_only_when_policy_does_not_rely_on_landlock() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir_all(&project).unwrap();
+        let build_with = |mode: NetworkMode, allow: Vec<String>, allow_approval: bool| {
+            let mut policy = Policy::default_agent();
+            policy.network.mode = mode;
+            policy.network.allow = allow;
+            policy.network.allow_approval = allow_approval;
+            let spec = SessionSpec {
+                project: project.clone(),
+                host_project: None,
+                store_dir: runtime.clone(),
+                policy,
+                resolved_deny_paths: None,
+            };
+            build_sandbox(&spec).unwrap().build().unwrap()
+        };
+
+        assert_eq!(
+            build_with(NetworkMode::AllowAudit, vec![], false)
+                .protection_policy
+                .state(Protection::NetTcp),
+            sandlock_core::ProtectionState::Degradable
+        );
+        assert_eq!(
+            build_with(
+                NetworkMode::Allowlist,
+                vec!["127.0.0.1:443".into()],
+                false
+            )
+            .protection_policy
+            .state(Protection::NetTcp),
+            sandlock_core::ProtectionState::Degradable
+        );
+        assert_eq!(
+            build_with(NetworkMode::Allowlist, vec![], true)
+                .protection_policy
+                .state(Protection::NetTcp),
+            sandlock_core::ProtectionState::Degradable
+        );
+        assert_eq!(
+            build_with(NetworkMode::DenyAll, vec![], false)
+                .protection_policy
+                .state(Protection::NetTcp),
+            sandlock_core::ProtectionState::Strict
+        );
+        assert_eq!(
+            build_with(NetworkMode::Allowlist, vec![], false)
+                .protection_policy
+                .state(Protection::NetTcp),
+            sandlock_core::ProtectionState::Strict
+        );
+    }
+
+    #[test]
+    fn network_policy_check_fails_closed_on_abi_v3() {
+        let make = |mode: NetworkMode, allow: Vec<String>, allow_approval: bool| {
+            let mut policy = Policy::default_agent();
+            policy.network.mode = mode;
+            policy.network.allow = allow;
+            policy.network.allow_approval = allow_approval;
+            policy
+        };
+
+        let deny_all = make(NetworkMode::DenyAll, vec![], false);
+        let empty_allowlist = make(NetworkMode::Allowlist, vec![], false);
+        let allow_audit = make(NetworkMode::AllowAudit, vec![], false);
+        let allowlist = make(NetworkMode::Allowlist, vec!["127.0.0.1:443".into()], false);
+        let approval = make(NetworkMode::Allowlist, vec![], true);
+
+        assert!(matches!(
+            check_network_policy_supported_for_abi(&deny_all, 3),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            check_network_policy_supported_for_abi(&empty_allowlist, 3),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(check_network_policy_supported_for_abi(&allow_audit, 3).is_ok());
+        assert!(check_network_policy_supported_for_abi(&allowlist, 3).is_ok());
+        assert!(check_network_policy_supported_for_abi(&approval, 3).is_ok());
+
+        for policy in [&deny_all, &empty_allowlist, &allow_audit, &allowlist, &approval] {
+            assert!(check_network_policy_supported_for_abi(policy, 4).is_ok());
+        }
     }
 }

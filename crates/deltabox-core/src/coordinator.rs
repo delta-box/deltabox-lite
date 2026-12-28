@@ -177,6 +177,14 @@ impl SessionCoordinator {
         // backend is asked.
         crate::capabilities::PlatformCapabilities::current(requested, self.command_execution)
             .check_start(durability, group_commit_ms)?;
+        #[cfg(target_os = "linux")]
+        if self.command_execution == CommandExecutionMode::Sandboxed {
+            let loaded_policy = match policy {
+                Some(path) => crate::policy::Policy::load(path)?,
+                None => crate::policy::Policy::default_agent(),
+            };
+            crate::backend::linux_sandlock::check_network_policy_supported(&loaded_policy)?;
+        }
         let info = match requested {
             FilesystemMode::CopyPrivate => {
                 #[cfg(not(windows))]

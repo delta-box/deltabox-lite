@@ -88,12 +88,17 @@ impl Server {
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid RPC response {line:?}: {e}"))
     }
 
-    /// Start a copy-private session under `policy` (TOML text); returns its id.
-    fn start_session(&mut self, policy: &str) -> String {
+    /// Try to start a copy-private session under `policy` (TOML text); returns the raw RPC response.
+    fn try_start_session(&mut self, policy: &str) -> Value {
         let policy_path: &Path = &self.root.path().join("policy.toml");
         std::fs::write(policy_path, policy).unwrap();
         let params = json!({"project": self.project, "policy": policy_path, "fs_mode": "copy-private", "require_fs_mode": true});
-        let start = self.call("session.start", params);
+        self.call("session.start", params)
+    }
+
+    /// Start a copy-private session under `policy` (TOML text); returns its id.
+    fn start_session(&mut self, policy: &str) -> String {
+        let start = self.try_start_session(policy);
         start["result"]["session_id"].as_str().expect("session.start succeeded").to_owned()
     }
 
@@ -258,11 +263,32 @@ fn static_network_modes_are_enforced() {
     assert_eq!(result["stdout"], "ok");
     server.stop_session(&sid);
 
-    // deny_all: not even loopback.
-    let sid = server.start_session(&policy_toml("deny_all", &[], false));
-    let result = server.curl(&sid, &local, &[], true);
-    assert_ne!(result["exit_code"], 0, "deny_all let a loopback connection through: {result}");
-    server.stop_session(&sid);
+    // deny_all and empty static allowlist: fail closed on Linux Landlock ABI < 4;
+    // otherwise verify not even loopback TCP is reachable.
+    #[cfg(target_os = "linux")]
+    let lacks_landlock_net_tcp = deltabox_core::backend::linux_sandlock::landlock_abi() < 4;
+    #[cfg(not(target_os = "linux"))]
+    let lacks_landlock_net_tcp = false;
+    if lacks_landlock_net_tcp {
+        for mode in ["deny_all", "allowlist"] {
+            let start = server.try_start_session(&policy_toml(mode, &[], false));
+            let err = start["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                err.contains("Landlock ABI v4+"),
+                "{mode}: expected fail-closed Landlock ABI v4+ error, got {start}"
+            );
+        }
+    } else {
+        let sid = server.start_session(&policy_toml("deny_all", &[], false));
+        let result = server.curl(&sid, &local, &[], true);
+        assert_ne!(result["exit_code"], 0, "deny_all let a loopback connection through: {result}");
+        server.stop_session(&sid);
+
+        let sid = server.start_session(&policy_toml("allowlist", &[], false));
+        let result = server.curl(&sid, &local, &[], true);
+        assert_ne!(result["exit_code"], 0, "empty allowlist let a loopback connection through: {result}");
+        server.stop_session(&sid);
+    }
 
     // allowlist with one loopback entry: the listed port answers, another is refused.
     let sid = server.start_session(&policy_toml("allowlist", &[format!("127.0.0.1:{port}")], false));
